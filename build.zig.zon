@@ -1,0 +1,26 @@
+.{
+    .name = .folio_lsp,
+    .version = "0.0.0",
+    .fingerprint = 0x3e80b0b15260f560, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .lish = .{
+            .path = "../lish",
+        },
+        .folio = .{
+            .path = "../folio",
+        },
+        .lish_lsp = .{
+            .path = "../lish-lsp",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "scripts",
+        "editors",
+        "README.md",
+        "LICENSE",
+    },
+}

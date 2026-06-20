@@ -1,0 +1,51 @@
+{
+  "name": "folio-lsp-vscode",
+  "displayName": "Folio",
+  "description": "Language support for folio (semantic tokens via folio-lsp, with lish highlighted inside {...} blocks).",
+  "version": "0.0.1",
+  "publisher": "folio",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onLanguage:folio"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "folio",
+        "aliases": ["Folio", "folio"],
+        "extensions": [".folio"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "configuration": {
+      "type": "object",
+      "title": "Folio",
+      "properties": {
+        "folio.server.path": {
+          "type": "string",
+          "default": "folio-lsp",
+          "description": "Absolute path to the folio-lsp binary, or just the name if it's on $PATH. Point this at scripts/dev-server.sh for a build-then-run dev loop."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.0"
+  }
+}
