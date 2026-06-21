@@ -107,6 +107,8 @@ pub const Server = struct {
             try server.handleReferences(id orelse return, params);
         } else if (std.mem.eql(u8, method, "textDocument/documentSymbol")) {
             try server.handleDocumentSymbol(id orelse return, params);
+        } else if (std.mem.eql(u8, method, "textDocument/rename")) {
+            try server.handleRename(id orelse return, params);
         } else if (std.mem.eql(u8, method, "textDocument/hover")) {
             try server.handleHover(id orelse return, params);
         } else if (std.mem.eql(u8, method, "textDocument/signatureHelp")) {
@@ -145,6 +147,7 @@ pub const Server = struct {
             "\"definitionProvider\":true," ++
             "\"referencesProvider\":true," ++
             "\"documentSymbolProvider\":true," ++
+            "\"renameProvider\":true," ++
             "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\" \"],\"retriggerCharacters\":[\" \"]}}," ++
             "\"serverInfo\":{\"name\":\"folio-lsp\",\"version\":\"0.0.0\"}}");
         try core.sendResult(server.writer, id, bw.buffered());
@@ -304,6 +307,49 @@ pub const Server = struct {
             try writeLocation(bw, dc.uri, dc.table, d.name_start, d.name_end);
         };
         try bw.writeByte(']');
+        try core.sendResult(server.writer, id, body.written());
+    }
+
+    /// Rename a scene: rewrite its `::name` declaration and every `scene "name"`
+    /// jump to the new name in one WorkspaceEdit.
+    fn handleRename(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
+        var arena = std.heap.ArenaAllocator.init(server.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const dc = (try server.docCursor(params, a)) orelse return core.sendResult(server.writer, id, "null");
+        const new_name = newNameOf(params) orelse return core.sendResult(server.writer, id, "null");
+        const decls = try scenes.declarations(dc.source, a);
+        const refs = try scenes.references(dc.source, dc.table, a);
+        const name = sceneNameAt(decls, refs, dc.cursor) orelse return core.sendResult(server.writer, id, "null");
+
+        const Span = struct { start: u32, end: u32 };
+        var spans: std.ArrayListUnmanaged(Span) = .empty;
+        for (decls) |d| if (std.mem.eql(u8, d.name, name)) try spans.append(a, .{ .start = d.name_start, .end = d.name_end });
+        for (refs) |r| if (std.mem.eql(u8, r.name, name)) try spans.append(a, .{ .start = r.start, .end = r.end });
+        std.mem.sort(Span, spans.items, {}, struct {
+            fn lt(_: void, x: Span, y: Span) bool {
+                return x.start < y.start;
+            }
+        }.lt);
+
+        var body: std.Io.Writer.Allocating = .init(a);
+        const bw = &body.writer;
+        try bw.writeAll("{\"changes\":{\"");
+        try core.writeJsonString(bw, dc.uri);
+        try bw.writeAll("\":[");
+        for (spans.items, 0..) |s, i| {
+            if (i != 0) try bw.writeByte(',');
+            const start = dc.table.position(s.start);
+            const end = dc.table.position(s.end);
+            try bw.print(
+                "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"newText\":\"",
+                .{ start.line, start.character, end.line, end.character },
+            );
+            try core.writeJsonString(bw, new_name);
+            try bw.writeAll("\"}");
+        }
+        try bw.writeAll("]}}");
         try core.sendResult(server.writer, id, body.written());
     }
 
@@ -471,6 +517,14 @@ fn writeLocation(bw: *std.Io.Writer, uri: []const u8, table: LineTable, start_by
     );
 }
 
+/// The `newName` string from a rename request.
+fn newNameOf(params: ?std.json.Value) ?[]const u8 {
+    const p = params orelse return null;
+    if (p != .object) return null;
+    const v = p.object.get("newName") orelse return null;
+    return if (v == .string) v.string else null;
+}
+
 /// `context.includeDeclaration` from a references request (defaults to true).
 fn includeDeclaration(params: ?std.json.Value) bool {
     const p = params orelse return true;
@@ -599,4 +653,17 @@ test "completion outside any block returns an empty list" {
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\"," ++
             "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":2}}}");
     try std.testing.expect(std.mem.indexOf(u8, out, "\"result\":[]") != null);
+}
+
+test "rename a scene rewrites its declaration and every jump" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buf: [8192]u8 = undefined;
+
+    // Cursor on the `::shop` declaration (line 2, char 3); one jump on line 1.
+    const out = try runRequest(arena.allocator(), &out_buf, "::main\n%{ scene \"shop\" } a\n::shop\nHi.\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":2,\"character\":3},\"newName\":\"market\"}}");
+    // The declaration and the one jump are both rewritten.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "\"newText\":\"market\""));
 }
