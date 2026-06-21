@@ -17,8 +17,14 @@ export function activate(_context: vscode.ExtensionContext): void {
         debug: { command: serverPath, transport: TransportKind.stdio },
     };
 
+    // Game host-vocabulary files (`<your-game> --dump-ops > ops.json`) teach the
+    // server about a host's ops so they get completion/hover/signature help
+    // inside {...} blocks. Paths are absolute or relative to the workspace root.
+    const vocabulary = config.get<string[]>('vocabulary', []);
+
     const clientOptions: LanguageClientOptions = {
         documentSelector: [{ scheme: 'file', language: 'folio' }],
+        initializationOptions: { vocabulary },
     };
 
     client = new LanguageClient('folio-lsp', 'Folio Language Server', serverOptions, clientOptions);

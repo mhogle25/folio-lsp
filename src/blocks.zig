@@ -1,18 +1,15 @@
-//! Enumerate the lish `{...}` blocks in a folio document, with byte-precise
-//! content ranges, so the server can delegate each block's lish to the lish_lsp
-//! analysis engines (the LSP analog of tree-sitter-folio's lish injection).
-//!
-//! folio's lexer is the source of truth for *which* `{...}` are blocks (it
-//! resolves the sigil / string / comment context). We use it to locate each
-//! block, then `lish.findExpressionBoundary` (the same shared function folio's
-//! lexer itself uses) for the exact content byte range -- folio's lexer trims
-//! the block's value, so offsets can't be derived from the token text alone.
+//! Enumerate the lish `{...}` blocks in a folio document with byte-precise
+//! content ranges, so the server can delegate each block's lish to lish_lsp.
+//! folio's lexer finds which `{...}` are blocks; `lish.findExpressionBoundary`
+//! gives the exact range (the lexer trims the value, so offsets can't come from
+//! the token text).
 
 const std = @import("std");
 const lish = @import("lish");
 const folio = @import("folio");
 const lish_lsp = @import("lish_lsp");
 
+const tok = folio.token;
 const LineTable = lish_lsp.diagnostics.LineTable;
 const TokenType = folio.token.TokenType;
 
@@ -55,9 +52,9 @@ pub fn collect(source: []const u8, table: LineTable, allocator: std.mem.Allocato
         // folio lexer line/col are 1-indexed; LineTable is 0-indexed.
         const token_start = table.byteAt(t.line - 1, t.column - 1);
         const brace = token_start + braceOffset(t.token_type);
-        if (brace >= source.len or source[brace] != '{') continue;
+        if (brace >= source.len or source[brace] != tok.BLOCK_OPEN) continue;
         const content_start = brace + 1;
-        const boundary = lish.findExpressionBoundary(source[content_start..], '{', '}') orelse continue;
+        const boundary = lish.findExpressionBoundary(source[content_start..], tok.BLOCK_OPEN, tok.BLOCK_CLOSE) orelse continue;
         const content_end = content_start + @as(u32, @intCast(boundary));
         try blocks.append(allocator, .{
             .start = content_start,
@@ -67,6 +64,16 @@ pub fn collect(source: []const u8, table: LineTable, allocator: std.mem.Allocato
     }
 
     return blocks.toOwnedSlice(allocator);
+}
+
+/// The block whose lish content contains `cursor`, if any. The bounds are
+/// inclusive of both ends, so completion fires right after the opening `{` and
+/// right before the closing `}`.
+pub fn containing(blocks: []const Block, cursor: u32) ?Block {
+    for (blocks) |block| {
+        if (cursor >= block.start and cursor <= block.end) return block;
+    }
+    return null;
 }
 
 const testing = std.testing;

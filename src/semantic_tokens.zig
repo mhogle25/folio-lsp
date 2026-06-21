@@ -1,11 +1,5 @@
-//! folio semantic tokens: folio's own structure (scene declarations, beat
-//! breaks, sigil strings) plus the lish inside each `{...}` block, delegated to
-//! the lish_lsp engine and offset into the outer document. The merged,
-//! source-ordered tokens become LSP's delta-encoded u32 stream.
-//!
-//! We reuse lish-lsp's legend verbatim, so a theme styles lish-in-folio
-//! identically to standalone lish; folio's structure tokens borrow the same
-//! standard types (scenes as keywords, sigil strings as strings).
+//! folio's structure tokens (scenes, beats, sigil strings) merged with the lish
+//! inside each `{...}` block, delta-encoded into LSP's token stream.
 
 const std = @import("std");
 const lish = @import("lish");
@@ -19,18 +13,26 @@ const Token = lish_lsp.semantic_tokens.Token;
 const LishRegistry = lish_lsp.lish_registry.LishRegistry;
 const TokenType = folio.token.TokenType;
 
-/// The legend advertised to clients: lish-lsp's, reused unchanged.
+// Types come from lish-lsp so lish-in-blocks colors identically; modifiers carry
+// folio's render modes (`#` instant, `@` typewriter, `%` deferred).
 pub const TOKEN_TYPES = lish_lsp.semantic_tokens.TOKEN_TYPES;
-pub const TOKEN_MODIFIERS = lish_lsp.semantic_tokens.TOKEN_MODIFIERS;
+pub const TOKEN_MODIFIERS = [_][]const u8{ "instant", "typewriter", "deferred" };
 
-/// Resolve a legend index by name at compile time, so folio's structure tokens
-/// track lish-lsp's legend instead of copying brittle literal indices.
 fn typeIndex(comptime name: []const u8) u32 {
     return comptime blk: {
         for (TOKEN_TYPES, 0..) |entry, i| {
             if (std.mem.eql(u8, entry, name)) break :blk @as(u32, @intCast(i));
         }
         @compileError("token type not in legend: " ++ name);
+    };
+}
+
+fn modBit(comptime name: []const u8) u32 {
+    return comptime blk: {
+        for (TOKEN_MODIFIERS, 0..) |m, i| {
+            if (std.mem.eql(u8, m, name)) break :blk @as(u32, 1) << @intCast(i);
+        }
+        @compileError("modifier not in legend: " ++ name);
     };
 }
 
@@ -49,9 +51,8 @@ fn lessByStart(_: void, a: Token, b: Token) bool {
     return a.start < b.start;
 }
 
-/// Emit semantic tokens for folio's own surface forms (everything but the lish
-/// blocks, which `collect` delegates). Scene `::` and beat `;;` are keywords;
-/// the scene name is a function (a navigable label); sigil strings are strings.
+// Scene `::` and beat `;;` are keywords; the scene name is a function (a
+// navigable label); sigil strings are strings tagged with their render mode.
 fn structureTokens(source: []const u8, table: LineTable, allocator: Allocator) Allocator.Error![]Token {
     const tokens = folio.lexer.tokenize(source, allocator) catch return allocator.alloc(Token, 0);
     defer allocator.free(tokens);
@@ -72,10 +73,11 @@ fn structureTokens(source: []const u8, table: LineTable, allocator: Allocator) A
                 try out.append(allocator, .{ .start = start, .end = start + 2, .type_index = TYPE_KEYWORD });
             },
             .instant_string, .char_string => {
-                // Span the whole literal: sigil + open quote + body + close quote.
+                // Whole literal: sigil + open quote + body + close quote.
                 const body_start = offsetOf(source, t.value);
                 const literal_end = body_start + @as(u32, @intCast(t.value.len)) + 1;
-                try out.append(allocator, .{ .start = start, .end = literal_end, .type_index = TYPE_STRING });
+                const mode = if (t.token_type == .instant_string) modBit("instant") else modBit("typewriter");
+                try out.append(allocator, .{ .start = start, .end = literal_end, .type_index = TYPE_STRING, .modifiers = mode });
             },
             else => {},
         }
@@ -152,15 +154,18 @@ test "beat break emits a keyword span" {
     try testing.expectEqualSlices(u32, &.{ 1, 0, 2, TYPE_KEYWORD, 0 }, tokens[10..15]);
 }
 
-test "sigil string spans sigil quote body and close quote" {
+test "sigil strings span the whole literal and carry their render mode" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // `#"hi"` -> the whole 5-byte literal is a string.
-    const tokens = try encodeStd("::s\n#\"hi\"\n", a);
-    // third token (index 10..15): the string on line 1, char 0, length 5.
-    try testing.expectEqualSlices(u32, &.{ 1, 0, 5, TYPE_STRING, 0 }, tokens[10..15]);
+    // `#"hi"` instant: line 1, char 0, length 5, string + instant modifier.
+    const instant = try encodeStd("::s\n#\"hi\"\n", a);
+    try testing.expectEqualSlices(u32, &.{ 1, 0, 5, TYPE_STRING, modBit("instant") }, instant[10..15]);
+
+    // `@"hi"` typewriter: same span, typewriter modifier.
+    const typewriter = try encodeStd("::s\n@\"hi\"\n", a);
+    try testing.expectEqualSlices(u32, &.{ 1, 0, 5, TYPE_STRING, modBit("typewriter") }, typewriter[10..15]);
 }
 
 test "lish block tokens are offset into the outer folio document" {
