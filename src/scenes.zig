@@ -55,8 +55,8 @@ fn walk(node: *const AstNode, block_start: u32, out: *std.ArrayListUnmanaged(Ref
         .expression => |expr| {
             if (sceneArg(expr)) |arg| try out.append(allocator, .{
                 .name = arg.body.value_literal.string,
-                .start = arg.position.start + block_start,
-                .end = arg.position.end + block_start,
+                .start = arg.position.start + 1 + block_start,
+                .end = arg.position.end - 1 + block_start,
             });
             try walk(expr.id, block_start, out, allocator);
             for (expr.args) |a| try walk(a, block_start, out, allocator);
@@ -66,7 +66,8 @@ fn walk(node: *const AstNode, block_start: u32, out: *std.ArrayListUnmanaged(Ref
     }
 }
 
-/// The quoted-string first argument of a `scene` call, or null.
+/// The quoted-string first argument of a `scene` call, or null. Its position
+/// includes both quotes; a reference spans only the name between them.
 fn sceneArg(expr: lish.ast.AstExpression) ?*const AstNode {
     if (!isBareIdent(expr.id, SCENE_OP)) return null;
     if (expr.args.len == 0) return null;
@@ -160,6 +161,18 @@ test "references finds scene jumps with folio-absolute spans" {
     // The span is the string content, offset to line 1 (inside the block).
     try testing.expectEqualStrings("shop", source[refs[0].start..refs[0].end]);
     try testing.expectEqual(@as(u32, 1), table.position(refs[0].start).line);
+}
+
+test "references span the text between the quotes, even with an escaped quote inside" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = "::main\nGo %{ scene \"say \\\"hi\\\"\" } now.\n";
+    const table = try LineTable.build(source, a);
+    const refs = try references(source, table, a);
+    try testing.expectEqual(@as(usize, 1), refs.len);
+    try testing.expectEqualStrings("say \"hi\"", refs[0].name);
+    try testing.expectEqualStrings("say \\\"hi\\\"", source[refs[0].start..refs[0].end]);
 }
 
 test "sceneCompletionStart detects a scene name being typed" {

@@ -33,7 +33,7 @@ jobs:
           path: lish-lsp
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.0
       - name: zig build test
         working-directory: folio-lsp
         run: zig build test
