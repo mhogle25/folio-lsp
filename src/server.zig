@@ -385,7 +385,7 @@ pub const Server = struct {
         const td = textDocumentOf(params) orelse return;
         const uri = core.stringField(td, "uri") orelse return;
         const text = core.stringField(td, "text") orelse return;
-        try server.documents.open(uri, text, 0);
+        try server.documents.open(uri, text, core.versionField(td));
         try server.publishDiagnostics(uri);
     }
 
@@ -401,7 +401,7 @@ pub const Server = struct {
         const last = changes.array.items[changes.array.items.len - 1];
         if (last != .object) return;
         const text = core.stringField(last.object, "text") orelse return;
-        try server.documents.replace(uri, text, 0);
+        try server.documents.replace(uri, text, core.versionField(td.object));
         try server.publishDiagnostics(uri);
     }
 
@@ -744,7 +744,7 @@ test "opening a document publishes its diagnostics under the folio source" {
     defer arena.deinit();
     var out_buf: [8192]u8 = undefined;
 
-    // Reopening with a jump to an undeclared scene: one warning.
+    // Reopening at version 4 with a jump to an undeclared scene: one warning.
     const out = try runRequest(
         arena.allocator(),
         &out_buf,
@@ -756,8 +756,25 @@ test "opening a document publishes its diagnostics under the folio source" {
     try expectJson("\"textDocument/publishDiagnostics\"", message.object.get("method"));
     const params = (message.object.get("params") orelse return error.TestExpectedField).object;
     try expectJson("\"file:///x.folio\"", params.get("uri"));
+    try expectJson("4", params.get("version"));
     const diagnostics = (params.get("diagnostics") orelse return error.TestExpectedField).array.items;
     try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
     try expectJson("2", diagnostics[0].object.get("severity"));
     try expectJson("\"folio\"", diagnostics[0].object.get("source"));
+}
+
+test "an edit publishes diagnostics under the edit's version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buf: [8192]u8 = undefined;
+
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        "::main\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\",\"version\":5}," ++
+            "\"contentChanges\":[{\"text\":\"::main\\nHi.\\n\"}]}}",
+    );
+    const message = try firstMessage(arena.allocator(), out);
+    try expectJson("{\"uri\":\"file:///x.folio\",\"version\":5,\"diagnostics\":[]}", message.object.get("params"));
 }
