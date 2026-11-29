@@ -24,6 +24,8 @@ pub const LishRegistry = lish_registry.LishRegistry;
 const PROJECT_VOCABULARY_FILE = "folio.ops.json";
 
 pub const Server = struct {
+    pub const NAME = "folio-lsp";
+
     state: core.State = .uninitialized,
     should_exit: bool = false,
     exit_was_unclean: bool = false,
@@ -61,73 +63,41 @@ pub const Server = struct {
         server.vocabulary_specs.deinit(server.allocator);
     }
 
-    /// Parse and dispatch one LSP message. `body` is the JSON payload (no
-    /// framing); `arena` is reset by the caller between calls.
     pub fn handle(server: *Server, body: []const u8, arena: std.mem.Allocator) !void {
-        const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| {
-            server.log.print("folio-lsp: parse error: {s}\n", .{@errorName(err)}) catch {};
-            server.log.flush() catch {};
-            return;
-        };
-        if (root != .object) return;
-        const method_val = root.object.get("method") orelse return;
-        if (method_val != .string) return;
-        return server.dispatch(method_val.string, root.object.get("id"), root.object.get("params"));
+        return core.handleMessage(server, body, arena);
     }
 
-    fn dispatch(server: *Server, method: []const u8, id: ?std.json.Value, params: ?std.json.Value) !void {
-        if (core.lifecycleReject(server.state, method)) |rej| {
-            if (id) |req_id| try server.sendError(req_id, rej.code, rej.message);
-            return;
-        }
-
-        if (std.mem.eql(u8, method, "initialize")) {
-            try server.handleInitialize(id orelse return, params);
-        } else if (std.mem.eql(u8, method, "initialized")) {
-            // notification, no response
-        } else if (std.mem.eql(u8, method, "shutdown")) {
-            server.state = .shutdown;
-            try server.sendNull(id orelse return);
-        } else if (std.mem.eql(u8, method, "exit")) {
-            server.should_exit = true;
-            server.exit_was_unclean = server.state != .shutdown;
-        } else if (std.mem.eql(u8, method, "textDocument/didOpen")) {
-            server.handleDidOpen(params) catch {};
-        } else if (std.mem.eql(u8, method, "textDocument/didChange")) {
-            server.handleDidChange(params) catch {};
-        } else if (std.mem.eql(u8, method, "textDocument/didClose")) {
-            server.handleDidClose(params);
-        } else if (std.mem.eql(u8, method, "textDocument/semanticTokens/full")) {
-            try server.handleSemanticTokensFull(id orelse return, params);
-        } else if (std.mem.eql(u8, method, "textDocument/completion")) {
-            try server.handleCompletion(id orelse return, params);
-        } else if (std.mem.eql(u8, method, "textDocument/definition")) {
-            try server.handleDefinition(id orelse return, params);
-        } else if (std.mem.eql(u8, method, "textDocument/references")) {
-            try server.handleReferences(id orelse return, params);
-        } else if (std.mem.eql(u8, method, "textDocument/documentSymbol")) {
-            try server.handleDocumentSymbol(id orelse return, params);
-        } else if (std.mem.eql(u8, method, "textDocument/rename")) {
-            try server.handleRename(id orelse return, params);
-        } else if (std.mem.eql(u8, method, "textDocument/hover")) {
-            try server.handleHover(id orelse return, params);
-        } else if (std.mem.eql(u8, method, "textDocument/signatureHelp")) {
-            try server.handleSignatureHelp(id orelse return, params);
-        } else {
-            if (id) |req_id| try server.sendError(req_id, .method_not_found, "method not supported");
+    pub fn dispatch(server: *Server, method: core.Method, id: ?std.json.Value, params: ?std.json.Value) !void {
+        switch (method) {
+            .initialize => try server.handleInitialize(id orelse return, params),
+            .initialized => {},
+            .shutdown => {
+                const request_id = id orelse return;
+                server.state = .shutdown;
+                try server.sendNull(request_id);
+            },
+            .exit => {
+                server.should_exit = true;
+                server.exit_was_unclean = server.state != .shutdown;
+            },
+            .did_open => try server.handleDidOpen(params),
+            .did_change => try server.handleDidChange(params),
+            .did_close => server.handleDidClose(params),
+            .semantic_tokens_full => try server.handleSemanticTokensFull(id orelse return, params),
+            .completion => try server.handleCompletion(id orelse return, params),
+            .definition => try server.handleDefinition(id orelse return, params),
+            .references => try server.handleReferences(id orelse return, params),
+            .document_symbol => try server.handleDocumentSymbol(id orelse return, params),
+            .rename => try server.handleRename(id orelse return, params),
+            .hover => try server.handleHover(id orelse return, params),
+            .signature_help => try server.handleSignatureHelp(id orelse return, params),
         }
     }
 
     fn handleInitialize(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
+        try core.collectRoots(server.allocator, &server.roots, params);
+        try core.collectVocabularySpecs(server.allocator, &server.vocabulary_specs, params);
         server.state = .initialized;
-        core.collectRoots(server.allocator, &server.roots, params) catch |err| {
-            server.log.print("folio-lsp: collectRoots failed: {s}\n", .{@errorName(err)}) catch {};
-            server.log.flush() catch {};
-        };
-        core.collectVocabularySpecs(server.allocator, &server.vocabulary_specs, params) catch |err| {
-            server.log.print("folio-lsp: collectVocabularySpecs failed: {s}\n", .{@errorName(err)}) catch {};
-            server.log.flush() catch {};
-        };
 
         try server.sendResult(id, lsp.InitializeResult{
             .capabilities = .{
@@ -164,7 +134,7 @@ pub const Server = struct {
         server.registry = registry;
 
         // Layer game-specific host ops from configured / auto-discovered files.
-        const merged = core.loadVocabularies("folio-lsp", PROJECT_VOCABULARY_FILE, server.io, server.log, server.allocator, &server.registry.?, server.vocabulary_specs.items, server.roots.items);
+        const merged = core.loadVocabularies(NAME, PROJECT_VOCABULARY_FILE, server.io, server.log, server.allocator, &server.registry.?, server.vocabulary_specs.items, server.roots.items);
         server.host_ops_loaded = merged > 0;
         return &server.registry.?;
     }
@@ -325,8 +295,8 @@ pub const Server = struct {
         const a = arena.allocator();
 
         const td = textDocumentOf(params) orelse return server.sendResult(id, &[_]lsp.DocumentSymbol{});
-        const doc = (server.documents.get(core.stringField(td, "uri") orelse return)) orelse
-            return server.sendResult(id, &[_]lsp.DocumentSymbol{});
+        const uri = core.stringField(td, "uri") orelse return server.sendResult(id, &[_]lsp.DocumentSymbol{});
+        const doc = server.documents.get(uri) orelse return server.sendResult(id, &[_]lsp.DocumentSymbol{});
         const table = try LineTable.build(doc.text, a);
         const decls = try scenes.declarations(doc.text, a);
 
@@ -796,4 +766,37 @@ test "an edit publishes diagnostics under the edit's version" {
     );
     const message = try firstMessage(arena.allocator(), out);
     try expectJson("{\"uri\":\"file:///x.folio\",\"version\":5,\"diagnostics\":[]}", message.object.get("params"));
+}
+
+test "document symbols for a request with no URI is an empty list, not silence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buffer: [8192]u8 = undefined;
+
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buffer,
+        "::main\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{}}}",
+    );
+    try expectJson("[]", try resultOf(arena.allocator(), out));
+}
+
+test "initialize that can't record its workspace answers internal_error and stays uninitialized" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var out_buffer: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buffer);
+    var log_buffer: [256]u8 = undefined;
+    var log = std.Io.Writer.fixed(&log_buffer);
+    var server = Server.init(failing.allocator(), &out, &log);
+    defer server.deinit();
+
+    try server.handle(
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///work"}}
+    , arena.allocator());
+    const message = try firstMessage(arena.allocator(), out.buffered());
+    try expectJson("{\"code\":-32603,\"message\":\"OutOfMemory\"}", message.object.get("error"));
+    try std.testing.expectEqual(core.State.uninitialized, server.state);
 }
