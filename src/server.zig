@@ -7,10 +7,10 @@ const folio = @import("folio");
 const lish_lsp = @import("lish_lsp");
 
 const core = lish_lsp.server_core;
-const protocol = lish_lsp.protocol;
 const document_store = lish_lsp.document_store;
 const lish_registry = lish_lsp.lish_registry;
 const feature_encode = lish_lsp.feature_encode;
+const lsp = lish_lsp.lsp_types;
 const LineTable = lish_lsp.diagnostics.LineTable;
 const semantic_tokens = @import("semantic_tokens.zig");
 const diagnostics_mod = @import("diagnostics.zig");
@@ -77,7 +77,7 @@ pub const Server = struct {
 
     fn dispatch(server: *Server, method: []const u8, id: ?std.json.Value, params: ?std.json.Value) !void {
         if (core.lifecycleReject(server.state, method)) |rej| {
-            if (id) |req_id| try core.sendError(server.writer, req_id, rej.code, rej.message);
+            if (id) |req_id| try server.sendError(req_id, rej.code, rej.message);
             return;
         }
 
@@ -87,7 +87,7 @@ pub const Server = struct {
             // notification, no response
         } else if (std.mem.eql(u8, method, "shutdown")) {
             server.state = .shutdown;
-            try core.sendResult(server.writer, id orelse return, "null");
+            try server.sendNull(id orelse return);
         } else if (std.mem.eql(u8, method, "exit")) {
             server.should_exit = true;
             server.exit_was_unclean = server.state != .shutdown;
@@ -114,7 +114,7 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, method, "textDocument/signatureHelp")) {
             try server.handleSignatureHelp(id orelse return, params);
         } else {
-            if (id) |req_id| try core.sendError(server.writer, req_id, .method_not_found, "method not supported");
+            if (id) |req_id| try server.sendError(req_id, .method_not_found, "method not supported");
         }
     }
 
@@ -129,28 +129,24 @@ pub const Server = struct {
             server.log.flush() catch {};
         };
 
-        var buf: [2048]u8 = undefined;
-        var bw = std.Io.Writer.fixed(&buf);
-        try bw.writeAll("{\"capabilities\":{\"textDocumentSync\":1,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[");
-        inline for (semantic_tokens.TOKEN_TYPES, 0..) |name, i| {
-            if (i != 0) try bw.writeByte(',');
-            try bw.print("\"{s}\"", .{name});
-        }
-        try bw.writeAll("],\"tokenModifiers\":[");
-        inline for (semantic_tokens.TOKEN_MODIFIERS, 0..) |name, i| {
-            if (i != 0) try bw.writeByte(',');
-            try bw.print("\"{s}\"", .{name});
-        }
-        try bw.writeAll("]},\"full\":true}," ++
-            "\"completionProvider\":{\"triggerCharacters\":[\"\\\"\"]}," ++
-            "\"hoverProvider\":true," ++
-            "\"definitionProvider\":true," ++
-            "\"referencesProvider\":true," ++
-            "\"documentSymbolProvider\":true," ++
-            "\"renameProvider\":true," ++
-            "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\" \"],\"retriggerCharacters\":[\" \"]}}," ++
-            "\"serverInfo\":{\"name\":\"folio-lsp\",\"version\":\"0.0.0\"}}");
-        try core.sendResult(server.writer, id, bw.buffered());
+        try server.sendResult(id, lsp.InitializeResult{
+            .capabilities = .{
+                .semanticTokensProvider = .{
+                    .legend = .{
+                        .tokenTypes = &semantic_tokens.TOKEN_TYPES,
+                        .tokenModifiers = &semantic_tokens.TOKEN_MODIFIERS,
+                    },
+                },
+                .completionProvider = .{ .triggerCharacters = &.{"\""} },
+                .hoverProvider = true,
+                .definitionProvider = true,
+                .referencesProvider = true,
+                .documentSymbolProvider = true,
+                .renameProvider = true,
+                .signatureHelpProvider = .{ .triggerCharacters = &.{ "(", " " }, .retriggerCharacters = &.{" "} },
+            },
+            .serverInfo = .{ .name = "folio-lsp", .version = "0.0.0" },
+        });
     }
 
     /// lish core plus folio's own ops (folio exposes them as `--dump-ops` JSON,
@@ -174,9 +170,9 @@ pub const Server = struct {
     }
 
     fn handleSemanticTokensFull(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
-        const td = textDocumentOf(params) orelse return core.sendResult(server.writer, id, "null");
-        const uri = core.stringField(td, "uri") orelse return core.sendResult(server.writer, id, "null");
-        const doc = server.documents.get(uri) orelse return core.sendResult(server.writer, id, "null");
+        const td = textDocumentOf(params) orelse return server.sendNull(id);
+        const uri = core.stringField(td, "uri") orelse return server.sendNull(id);
+        const doc = server.documents.get(uri) orelse return server.sendNull(id);
 
         var arena = std.heap.ArenaAllocator.init(server.allocator);
         defer arena.deinit();
@@ -185,15 +181,7 @@ pub const Server = struct {
         const registry = try server.ensureRegistry();
         const data = try semantic_tokens.encode(doc.text, registry, a);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        const bw = &body.writer;
-        try bw.writeAll("{\"data\":[");
-        for (data, 0..) |v, i| {
-            if (i != 0) try bw.writeByte(',');
-            try bw.print("{d}", .{v});
-        }
-        try bw.writeAll("]}");
-        try core.sendResult(server.writer, id, body.written());
+        try server.sendResult(id, lsp.SemanticTokens{ .data = data });
     }
 
     /// The document, cursor byte, and line table for a position request.
@@ -224,7 +212,7 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const loc = (try server.locate(params, a)) orelse return core.sendResult(server.writer, id, "[]");
+        const loc = (try server.locate(params, a)) orelse return server.sendResult(id, &[_]lsp.CompletionItem{});
 
         // Inside `scene "..."`, offer the document's scene names instead of lish.
         if (scenes.sceneCompletionStart(loc.block.text, loc.cursor - loc.block.start)) |content_start| {
@@ -233,16 +221,14 @@ pub const Server = struct {
 
         const registry = try server.ensureRegistry();
         const result = (try lish_lsp.completion.collect(loc.block.text, loc.cursor - loc.block.start, registry, null, .expression, a)) orelse
-            return core.sendResult(server.writer, id, "[]");
+            return server.sendResult(id, &[_]lsp.CompletionItem{});
 
         // replace_start is block-local; offset it back into the folio document.
         // The cursor is already folio-absolute.
         const range_start = loc.table.position(result.replace_start + loc.block.start);
         const range_end = loc.table.position(loc.cursor);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        try feature_encode.completionList(&body.writer, result.items, range_start, range_end);
-        try core.sendResult(server.writer, id, body.written());
+        try server.sendResult(id, try feature_encode.completionList(a, result.items, range_start, range_end));
     }
 
     /// Completion items for the document's scene names, replacing the partial
@@ -255,9 +241,7 @@ pub const Server = struct {
         const range_start = loc.table.position(content_start);
         const range_end = loc.table.position(loc.cursor);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        try feature_encode.completionList(&body.writer, items.items, range_start, range_end);
-        try core.sendResult(server.writer, id, body.written());
+        try server.sendResult(id, try feature_encode.completionList(a, items.items, range_start, range_end));
     }
 
     /// Go-to-definition: a `scene "x"` jump resolves to the `::x` declaration.
@@ -266,15 +250,13 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const dc = (try server.docCursor(params, a)) orelse return core.sendResult(server.writer, id, "null");
+        const dc = (try server.docCursor(params, a)) orelse return server.sendNull(id);
         const refs = try scenes.references(dc.source, dc.table, a);
-        const ref = refContaining(refs, dc.cursor) orelse return core.sendResult(server.writer, id, "null");
+        const ref = refContaining(refs, dc.cursor) orelse return server.sendNull(id);
         const decls = try scenes.declarations(dc.source, a);
-        const decl = declNamed(decls, ref.name) orelse return core.sendResult(server.writer, id, "null");
+        const decl = declNamed(decls, ref.name) orelse return server.sendNull(id);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        try writeLocation(&body.writer, dc.uri, dc.table, decl.name_start, decl.name_end);
-        try core.sendResult(server.writer, id, body.written());
+        try server.sendResult(id, locationOf(dc.uri, dc.table, decl.name_start, decl.name_end));
     }
 
     /// Find-references: every `scene "x"` jump to the scene named at the cursor
@@ -285,29 +267,21 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const dc = (try server.docCursor(params, a)) orelse return core.sendResult(server.writer, id, "[]");
+        const dc = (try server.docCursor(params, a)) orelse return server.sendResult(id, &[_]lsp.Location{});
         const decls = try scenes.declarations(dc.source, a);
         const refs = try scenes.references(dc.source, dc.table, a);
-        const name = sceneNameAt(decls, refs, dc.cursor) orelse return core.sendResult(server.writer, id, "[]");
+        const name = sceneNameAt(decls, refs, dc.cursor) orelse return server.sendResult(id, &[_]lsp.Location{});
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        const bw = &body.writer;
-        try bw.writeByte('[');
-        var first = true;
+        var locations: std.ArrayList(lsp.Location) = .empty;
         for (refs) |ref| {
             if (!std.mem.eql(u8, ref.name, name)) continue;
-            if (!first) try bw.writeByte(',');
-            first = false;
-            try writeLocation(bw, dc.uri, dc.table, ref.start, ref.end);
+            try locations.append(a, locationOf(dc.uri, dc.table, ref.start, ref.end));
         }
         if (includeDeclaration(params)) for (decls) |d| {
             if (!std.mem.eql(u8, d.name, name)) continue;
-            if (!first) try bw.writeByte(',');
-            first = false;
-            try writeLocation(bw, dc.uri, dc.table, d.name_start, d.name_end);
+            try locations.append(a, locationOf(dc.uri, dc.table, d.name_start, d.name_end));
         };
-        try bw.writeByte(']');
-        try core.sendResult(server.writer, id, body.written());
+        try server.sendResult(id, locations.items);
     }
 
     /// Rename a scene: rewrite its `::name` declaration and every `scene "name"`
@@ -317,11 +291,11 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const dc = (try server.docCursor(params, a)) orelse return core.sendResult(server.writer, id, "null");
-        const new_name = newNameOf(params) orelse return core.sendResult(server.writer, id, "null");
+        const dc = (try server.docCursor(params, a)) orelse return server.sendNull(id);
+        const new_name = newNameOf(params) orelse return server.sendNull(id);
         const decls = try scenes.declarations(dc.source, a);
         const refs = try scenes.references(dc.source, dc.table, a);
-        const name = sceneNameAt(decls, refs, dc.cursor) orelse return core.sendResult(server.writer, id, "null");
+        const name = sceneNameAt(decls, refs, dc.cursor) orelse return server.sendNull(id);
 
         const Span = struct { start: u32, end: u32 };
         var spans: std.ArrayListUnmanaged(Span) = .empty;
@@ -333,24 +307,14 @@ pub const Server = struct {
             }
         }.lt);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        const bw = &body.writer;
-        try bw.writeAll("{\"changes\":{\"");
-        try core.writeJsonString(bw, dc.uri);
-        try bw.writeAll("\":[");
-        for (spans.items, 0..) |s, i| {
-            if (i != 0) try bw.writeByte(',');
-            const start = dc.table.position(s.start);
-            const end = dc.table.position(s.end);
-            try bw.print(
-                "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"newText\":\"",
-                .{ start.line, start.character, end.line, end.character },
-            );
-            try core.writeJsonString(bw, new_name);
-            try bw.writeAll("\"}");
-        }
-        try bw.writeAll("]}}");
-        try core.sendResult(server.writer, id, body.written());
+        const edits = try a.alloc(lsp.TextEdit, spans.items.len);
+        for (spans.items, edits) |span, *edit| edit.* = .{
+            .range = .{ .start = dc.table.position(span.start), .end = dc.table.position(span.end) },
+            .newText = new_name,
+        };
+        var changes: std.json.ArrayHashMap([]const lsp.TextEdit) = .{};
+        try changes.map.put(a, dc.uri, edits);
+        try server.sendResult(id, lsp.WorkspaceEdit{ .changes = changes });
     }
 
     /// Document outline: one symbol per scene, ranged over its body (the `::name`
@@ -360,17 +324,14 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const td = textDocumentOf(params) orelse return core.sendResult(server.writer, id, "[]");
+        const td = textDocumentOf(params) orelse return server.sendResult(id, &[_]lsp.DocumentSymbol{});
         const doc = (server.documents.get(core.stringField(td, "uri") orelse return)) orelse
-            return core.sendResult(server.writer, id, "[]");
+            return server.sendResult(id, &[_]lsp.DocumentSymbol{});
         const table = try LineTable.build(doc.text, a);
         const decls = try scenes.declarations(doc.text, a);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        const bw = &body.writer;
-        try bw.writeByte('[');
-        for (decls, 0..) |d, i| {
-            if (i != 0) try bw.writeByte(',');
+        const symbols = try a.alloc(lsp.DocumentSymbol, decls.len);
+        for (decls, symbols, 0..) |d, *symbol, i| {
             const name_pos = table.position(d.name_start);
             const name_end = table.position(d.name_end);
             // Scene body runs to the next scene's line, or to end of document.
@@ -379,16 +340,14 @@ pub const Server = struct {
             else
                 table.position(@intCast(doc.text.len)).line + 1;
 
-            try bw.writeAll("{\"name\":\"");
-            try core.writeJsonString(bw, d.name);
-            try bw.print(
-                "\",\"kind\":12,\"range\":{{\"start\":{{\"line\":{d},\"character\":0}},\"end\":{{\"line\":{d},\"character\":0}}}}," ++
-                    "\"selectionRange\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}}}}",
-                .{ name_pos.line, end_line, name_pos.line, name_pos.character, name_end.line, name_end.character },
-            );
+            symbol.* = .{
+                .name = d.name,
+                .kind = lsp.SYMBOL_KIND_FUNCTION,
+                .range = .{ .start = .{ .line = name_pos.line, .character = 0 }, .end = .{ .line = end_line, .character = 0 } },
+                .selectionRange = .{ .start = name_pos, .end = name_end },
+            };
         }
-        try bw.writeByte(']');
-        try core.sendResult(server.writer, id, body.written());
+        try server.sendResult(id, symbols);
     }
 
     fn handleHover(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
@@ -396,17 +355,15 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const loc = (try server.locate(params, a)) orelse return core.sendResult(server.writer, id, "null");
+        const loc = (try server.locate(params, a)) orelse return server.sendNull(id);
         const registry = try server.ensureRegistry();
         const result = (try lish_lsp.hover.hoverAt(loc.block.text, loc.cursor - loc.block.start, registry, null, a)) orelse
-            return core.sendResult(server.writer, id, "null");
+            return server.sendNull(id);
 
         const start = loc.table.position(result.start + loc.block.start);
         const end = loc.table.position(result.end + loc.block.start);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        try feature_encode.hover(&body.writer, result.markdown, start, end);
-        try core.sendResult(server.writer, id, body.written());
+        try server.sendResult(id, feature_encode.hover(result.markdown, start, end));
     }
 
     fn handleSignatureHelp(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
@@ -414,16 +371,14 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const loc = (try server.locate(params, a)) orelse return core.sendResult(server.writer, id, "null");
+        const loc = (try server.locate(params, a)) orelse return server.sendNull(id);
         const registry = try server.ensureRegistry();
         // Signature help reports only an active parameter index, no spans, so it
         // needs no offset translation back into the folio document.
         const help = (try lish_lsp.signature_help.at(loc.block.text, loc.cursor - loc.block.start, registry, .expression, a)) orelse
-            return core.sendResult(server.writer, id, "null");
+            return server.sendNull(id);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        try feature_encode.signatureHelp(&body.writer, help);
-        try core.sendResult(server.writer, id, body.written());
+        try server.sendResult(id, try feature_encode.signatureHelp(a, help));
     }
 
     fn handleDidOpen(server: *Server, params: ?std.json.Value) !void {
@@ -469,14 +424,27 @@ pub const Server = struct {
         const table = try LineTable.build(doc.text, a);
         const diags = try diagnostics_mod.collect(doc.text, registry, server.host_ops_loaded, table, a);
 
-        var body: std.Io.Writer.Allocating = .init(a);
-        const bw = &body.writer;
-        try bw.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"");
-        try core.writeJsonString(bw, uri);
-        try bw.print("\",\"version\":{d},\"diagnostics\":", .{doc.version});
-        try feature_encode.diagnostics(bw, diags, table, "folio");
-        try bw.writeAll("}}");
-        try protocol.writeMessage(server.writer, body.written());
+        try server.sendNotification("textDocument/publishDiagnostics", lsp.PublishDiagnosticsParams{
+            .uri = uri,
+            .version = doc.version,
+            .diagnostics = try feature_encode.diagnostics(a, diags, table, "folio"),
+        });
+    }
+
+    fn sendResult(server: *Server, id: std.json.Value, result: anytype) !void {
+        return core.sendResult(server.writer, server.allocator, id, result);
+    }
+
+    fn sendNull(server: *Server, id: std.json.Value) !void {
+        return core.sendNull(server.writer, server.allocator, id);
+    }
+
+    fn sendNotification(server: *Server, method: []const u8, params: anytype) !void {
+        return core.sendNotification(server.writer, server.allocator, method, params);
+    }
+
+    fn sendError(server: *Server, id: std.json.Value, code: core.ErrorCode, message: []const u8) !void {
+        return core.sendError(server.writer, server.allocator, id, code, message);
     }
 };
 
@@ -506,15 +474,8 @@ fn sceneNameAt(decls: []const scenes.Declaration, refs: []const scenes.Reference
     return null;
 }
 
-fn writeLocation(bw: *std.Io.Writer, uri: []const u8, table: LineTable, start_byte: u32, end_byte: u32) !void {
-    const start = table.position(start_byte);
-    const end = table.position(end_byte);
-    try bw.writeAll("{\"uri\":\"");
-    try core.writeJsonString(bw, uri);
-    try bw.print(
-        "\",\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}}}}",
-        .{ start.line, start.character, end.line, end.character },
-    );
+fn locationOf(uri: []const u8, table: LineTable, start_byte: u32, end_byte: u32) lsp.Location {
+    return .{ .uri = uri, .range = .{ .start = table.position(start_byte), .end = table.position(end_byte) } };
 }
 
 /// The `newName` string from a rename request.
@@ -535,6 +496,25 @@ fn includeDeclaration(params: ?std.json.Value) bool {
     return if (inc == .bool) inc.bool else true;
 }
 
+/// The first message in `out`, read back with the real framing reader.
+fn firstMessage(arena: std.mem.Allocator, out: []const u8) !std.json.Value {
+    var reader = std.Io.Reader.fixed(out);
+    const body = try lish_lsp.protocol.readMessage(&reader, arena);
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+}
+
+fn resultOf(arena: std.mem.Allocator, out: []const u8) !std.json.Value {
+    return (try firstMessage(arena, out)).object.get("result") orelse error.TestExpectedField;
+}
+
+fn expectJson(expected: []const u8, value: ?std.json.Value) !void {
+    const present = value orelse return error.TestExpectedField;
+    var buffer: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(present, .{}, &writer);
+    try std.testing.expectEqualStrings(expected, writer.buffered());
+}
+
 test "initialize transitions state and advertises folio capabilities" {
     var out_buf: [4096]u8 = undefined;
     var out_writer = std.Io.Writer.fixed(&out_buf);
@@ -552,11 +532,28 @@ test "initialize transitions state and advertises folio capabilities" {
     );
 
     try std.testing.expectEqual(core.State.initialized, server.state);
-    const out = out_writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"serverInfo\":{\"name\":\"folio-lsp\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"hoverProvider\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"semanticTokensProvider\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"tokenTypes\":[\"comment\"") != null);
+    const result = try resultOf(arena.allocator(), out_writer.buffered());
+    const capabilities = (result.object.get("capabilities") orelse return error.TestExpectedField).object;
+
+    try std.testing.expectEqual(@as(usize, 9), capabilities.count());
+    try expectJson("1", capabilities.get("textDocumentSync"));
+    try expectJson("{\"triggerCharacters\":[\"\\\"\"]}", capabilities.get("completionProvider"));
+    try expectJson("true", capabilities.get("hoverProvider"));
+    try expectJson("true", capabilities.get("definitionProvider"));
+    try expectJson("true", capabilities.get("referencesProvider"));
+    try expectJson("true", capabilities.get("documentSymbolProvider"));
+    try expectJson("true", capabilities.get("renameProvider"));
+    try expectJson("{\"triggerCharacters\":[\"(\",\" \"],\"retriggerCharacters\":[\" \"]}", capabilities.get("signatureHelpProvider"));
+
+    const semantic = (capabilities.get("semanticTokensProvider") orelse return error.TestExpectedField).object;
+    try expectJson("true", semantic.get("full"));
+    const legend = (semantic.get("legend") orelse return error.TestExpectedField).object;
+    const token_types = (legend.get("tokenTypes") orelse return error.TestExpectedField).array.items;
+    try std.testing.expectEqual(semantic_tokens.TOKEN_TYPES.len, token_types.len);
+    for (semantic_tokens.TOKEN_TYPES, token_types) |expected, sent| try std.testing.expectEqualStrings(expected, sent.string);
+    try expectJson("[\"instant\",\"typewriter\",\"deferred\"]", legend.get("tokenModifiers"));
+
+    try expectJson("{\"name\":\"folio-lsp\",\"version\":\"0.0.0\"}", result.object.get("serverInfo"));
 }
 
 test "semanticTokens/full encodes folio structure plus delegated lish blocks" {
@@ -603,9 +600,11 @@ fn runRequest(arena: std.mem.Allocator, out_buf: []u8, text: []const u8, request
 
     try server.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", arena);
     var open_buf: std.Io.Writer.Allocating = .init(arena);
-    try open_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\",\"languageId\":\"folio\",\"version\":0,\"text\":\"");
-    try core.writeJsonString(&open_buf.writer, text);
-    try open_buf.writer.writeAll("\"}}}");
+    try std.json.Stringify.value(.{
+        .jsonrpc = "2.0",
+        .method = "textDocument/didOpen",
+        .params = .{ .textDocument = .{ .uri = "file:///x.folio", .languageId = "folio", .version = 0, .text = text } },
+    }, .{}, &open_buf.writer);
     try server.handle(open_buf.written(), arena);
 
     out_writer = std.Io.Writer.fixed(out_buf);
@@ -680,6 +679,85 @@ test "rename a scene rewrites its declaration and every jump" {
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\"," ++
             "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":2,\"character\":3},\"newName\":\"market\"}}",
     );
-    // The declaration and the one jump are both rewritten.
+    // The declaration and the one jump are both rewritten, under the document's uri.
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "\"newText\":\"market\""));
+    const changes = ((try resultOf(arena.allocator(), out)).object.get("changes") orelse return error.TestExpectedField).object;
+    try std.testing.expectEqual(@as(usize, 1), changes.count());
+    const edits = changes.get("file:///x.folio") orelse return error.TestExpectedField;
+    try std.testing.expectEqual(@as(usize, 2), edits.array.items.len);
+}
+
+test "references list every jump, and the declaration only when asked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buf: [8192]u8 = undefined;
+    const text = "::main\n%{ scene \"shop\" } a\n::shop\nHi.\n";
+    const jump = "{\"uri\":\"file:///x.folio\",\"range\":{\"start\":{\"line\":1,\"character\":10},\"end\":{\"line\":1,\"character\":14}}}";
+    const declaration = "{\"uri\":\"file:///x.folio\",\"range\":{\"start\":{\"line\":2,\"character\":2},\"end\":{\"line\":2,\"character\":6}}}";
+
+    // Cursor on the `::shop` declaration (line 2, char 3).
+    const with_declaration = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        text,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/references\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":2,\"character\":3},\"context\":{\"includeDeclaration\":true}}}",
+    );
+    try expectJson("[" ++ jump ++ "," ++ declaration ++ "]", try resultOf(arena.allocator(), with_declaration));
+
+    const without_declaration = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        text,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/references\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":2,\"character\":3},\"context\":{\"includeDeclaration\":false}}}",
+    );
+    try expectJson("[" ++ jump ++ "]", try resultOf(arena.allocator(), without_declaration));
+}
+
+test "document symbols give each scene its name, kind, and body range" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buf: [8192]u8 = undefined;
+
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        "::main\n%{ scene \"shop\" } a\n::shop\nHi.\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"}}}",
+    );
+    const symbols = (try resultOf(arena.allocator(), out)).array.items;
+    try std.testing.expectEqual(@as(usize, 2), symbols.len);
+    // `main` runs from its own line to the line `shop` starts on.
+    try expectJson(
+        "{\"name\":\"main\",\"kind\":12,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":2,\"character\":0}}," ++
+            "\"selectionRange\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":6}}}",
+        symbols[0],
+    );
+    try expectJson("\"shop\"", symbols[1].object.get("name"));
+    try expectJson("12", symbols[1].object.get("kind"));
+    try expectJson("{\"start\":{\"line\":2,\"character\":2},\"end\":{\"line\":2,\"character\":6}}", symbols[1].object.get("selectionRange"));
+}
+
+test "opening a document publishes its diagnostics under the folio source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buf: [8192]u8 = undefined;
+
+    // Reopening with a jump to an undeclared scene: one warning.
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        "::main\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":" ++
+            "{\"uri\":\"file:///x.folio\",\"languageId\":\"folio\",\"version\":4,\"text\":\"::main\\n%{ scene \\\"gone\\\" }\\n\"}}}",
+    );
+    const message = try firstMessage(arena.allocator(), out);
+    try expectJson("\"textDocument/publishDiagnostics\"", message.object.get("method"));
+    const params = (message.object.get("params") orelse return error.TestExpectedField).object;
+    try expectJson("\"file:///x.folio\"", params.get("uri"));
+    const diagnostics = (params.get("diagnostics") orelse return error.TestExpectedField).array.items;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try expectJson("2", diagnostics[0].object.get("severity"));
+    try expectJson("\"folio\"", diagnostics[0].object.get("source"));
 }
