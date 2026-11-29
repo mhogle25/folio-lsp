@@ -620,9 +620,13 @@ test "completion inside a block delegates to lish and offsets the edit range" {
     var out_buf: [8192]u8 = undefined;
 
     // Cursor after `ma` (line 1, char 4) inside `{ ma }`: lish completes it.
-    const out = try runRequest(arena.allocator(), &out_buf, "::s\n{ ma }\n",
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        "::s\n{ ma }\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\"," ++
-            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":4}}}");
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":4}}}",
+    );
     try std.testing.expect(std.mem.indexOf(u8, out, "\"label\":\"map\"") != null);
     // The edit range must point at the block (line 1), not the document origin.
     try std.testing.expect(std.mem.indexOf(u8, out, "\"line\":1") != null);
@@ -634,9 +638,13 @@ test "hover inside a block resolves the lish name" {
     var out_buf: [8192]u8 = undefined;
 
     // Cursor on `map` (line 1, char 3) inside `{ map }`.
-    const out = try runRequest(arena.allocator(), &out_buf, "::s\n{ map }\n",
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        "::s\n{ map }\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\"," ++
-            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":3}}}");
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":3}}}",
+    );
     try std.testing.expect(std.mem.indexOf(u8, out, "\"kind\":\"markdown\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "map") != null);
     // The underline range is offset into the folio document (line 1).
@@ -649,9 +657,13 @@ test "completion outside any block returns an empty list" {
     var out_buf: [4096]u8 = undefined;
 
     // Cursor in plain dialogue (line 1, char 2): no lish block here.
-    const out = try runRequest(arena.allocator(), &out_buf, "::s\nhello\n",
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        "::s\nhello\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\"," ++
-            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":2}}}");
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":2}}}",
+    );
     try std.testing.expect(std.mem.indexOf(u8, out, "\"result\":[]") != null);
 }
 
@@ -661,9 +673,13 @@ test "rename a scene rewrites its declaration and every jump" {
     var out_buf: [8192]u8 = undefined;
 
     // Cursor on the `::shop` declaration (line 2, char 3); one jump on line 1.
-    const out = try runRequest(arena.allocator(), &out_buf, "::main\n%{ scene \"shop\" } a\n::shop\nHi.\n",
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        "::main\n%{ scene \"shop\" } a\n::shop\nHi.\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\"," ++
-            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":2,\"character\":3},\"newName\":\"market\"}}");
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":2,\"character\":3},\"newName\":\"market\"}}",
+    );
     // The declaration and the one jump are both rewritten.
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "\"newText\":\"market\""));
 }

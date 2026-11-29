@@ -126,8 +126,15 @@ fn openQuoteBefore(text: []const u8, cursor: u32) ?u32 {
 /// quotes), so the word before `scene "..."` is read cleanly.
 fn isWordBoundary(c: u8) bool {
     return switch (c) {
-        tok.EXPRESSION_OPEN, tok.EXPRESSION_CLOSE, tok.LIST_OPEN, tok.LIST_CLOSE,
-        tok.BLOCK_OPEN, tok.BLOCK_CLOSE, tok.QUOTE_DOUBLE, tok.QUOTE_SINGLE => true,
+        tok.EXPRESSION_OPEN,
+        tok.EXPRESSION_CLOSE,
+        tok.LIST_OPEN,
+        tok.LIST_CLOSE,
+        tok.BLOCK_OPEN,
+        tok.BLOCK_CLOSE,
+        tok.QUOTE_DOUBLE,
+        tok.QUOTE_SINGLE,
+        => true,
         else => false,
     };
 }
