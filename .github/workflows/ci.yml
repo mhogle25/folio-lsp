@@ -9,6 +9,7 @@ jobs:
   test:
     name: folio-lsp
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # folio-lsp's build.zig.zon pins path deps on lish, folio, and lish-lsp,
       # so all three must sit beside it. Tests against their main branches.
