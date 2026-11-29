@@ -334,16 +334,16 @@ pub const Server = struct {
         for (decls, symbols, 0..) |d, *symbol, i| {
             const name_pos = table.position(d.name_start);
             const name_end = table.position(d.name_end);
-            // Scene body runs to the next scene's line, or to end of document.
-            const end_line = if (i + 1 < decls.len)
-                table.position(decls[i + 1].name_start).line
+            // A scene runs to the start of the next scene's line, or to the end of the document.
+            const body_end: lsp.Position = if (i + 1 < decls.len)
+                .{ .line = table.position(decls[i + 1].name_start).line, .character = 0 }
             else
-                table.position(@intCast(doc.text.len)).line + 1;
+                table.position(@intCast(doc.text.len));
 
             symbol.* = .{
                 .name = d.name,
                 .kind = lsp.SYMBOL_KIND_FUNCTION,
-                .range = .{ .start = .{ .line = name_pos.line, .character = 0 }, .end = .{ .line = end_line, .character = 0 } },
+                .range = .{ .start = .{ .line = name_pos.line, .character = 0 }, .end = body_end },
                 .selectionRange = .{ .start = name_pos, .end = name_end },
             };
         }
@@ -734,9 +734,28 @@ test "document symbols give each scene its name, kind, and body range" {
             "\"selectionRange\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":6}}}",
         symbols[0],
     );
-    try expectJson("\"shop\"", symbols[1].object.get("name"));
-    try expectJson("12", symbols[1].object.get("kind"));
-    try expectJson("{\"start\":{\"line\":2,\"character\":2},\"end\":{\"line\":2,\"character\":6}}", symbols[1].object.get("selectionRange"));
+    // `shop`, the last scene, runs to the end of the text: line 4, after the final newline.
+    try expectJson(
+        "{\"name\":\"shop\",\"kind\":12,\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":4,\"character\":0}}," ++
+            "\"selectionRange\":{\"start\":{\"line\":2,\"character\":2},\"end\":{\"line\":2,\"character\":6}}}",
+        symbols[1],
+    );
+}
+
+test "the last scene's range ends where the text ends, with no final newline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buf: [8192]u8 = undefined;
+
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buf,
+        "::main\nA\n::shop\nHi.",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"}}}",
+    );
+    const symbols = (try resultOf(arena.allocator(), out)).array.items;
+    try std.testing.expectEqual(@as(usize, 2), symbols.len);
+    try expectJson("{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":3,\"character\":3}}", symbols[1].object.get("range"));
 }
 
 test "opening a document publishes its diagnostics under the folio source" {
