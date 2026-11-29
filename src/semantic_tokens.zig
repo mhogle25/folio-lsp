@@ -54,7 +54,7 @@ fn lessByStart(_: void, a: Token, b: Token) bool {
 // Scene `::` and beat `;;` are keywords; the scene name is a function (a
 // navigable label); sigil strings are strings tagged with their render mode.
 fn structureTokens(source: []const u8, table: LineTable, allocator: Allocator) Allocator.Error![]Token {
-    const tokens = folio.lexer.tokenize(source, allocator) catch return allocator.alloc(Token, 0);
+    const tokens = try blocks_mod.tokensOrNone(source, allocator);
     defer allocator.free(tokens);
 
     var out: std.ArrayList(Token) = .empty;

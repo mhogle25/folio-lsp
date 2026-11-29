@@ -11,6 +11,7 @@ const lish_lsp = @import("lish_lsp");
 
 const tok = folio.token;
 const LineTable = lish_lsp.diagnostics.LineTable;
+const Token = folio.token.Token;
 const TokenType = folio.token.TokenType;
 
 pub const Block = struct {
@@ -40,8 +41,16 @@ fn braceOffset(t: TokenType) u32 {
 /// Enumerate the blocks in `source`. The caller owns the returned slice
 /// (allocated in `allocator`); each `text` aliases into `source`. A folio lex
 /// error yields no blocks (degraded, never a crash).
+/// The document's folio tokens, or none when it doesn't lex (diagnostics report that error).
+pub fn tokensOrNone(source: []const u8, allocator: std.mem.Allocator) std.mem.Allocator.Error![]Token {
+    return folio.lexer.tokenize(source, allocator) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnclosedBrace, error.UnclosedString, error.EmptySceneName => allocator.alloc(Token, 0),
+    };
+}
+
 pub fn collect(source: []const u8, table: LineTable, allocator: std.mem.Allocator) ![]Block {
-    const tokens = folio.lexer.tokenize(source, allocator) catch return allocator.alloc(Block, 0);
+    const tokens = try tokensOrNone(source, allocator);
     defer allocator.free(tokens);
 
     var blocks: std.ArrayListUnmanaged(Block) = .empty;
@@ -99,4 +108,25 @@ test "collect finds each block's lish content with byte-precise ranges" {
     try testing.expectEqualStrings(" scene market ", blocks[2].text);
     // Ranges are exact: source[start..end] == text.
     for (blocks) |b| try testing.expectEqualStrings(b.text, source[b.start..b.end]);
+}
+
+test "collect never drops a block: it finds it or fails with OutOfMemory; a file that won't lex has none" {
+    const source = "::s\n{ say 1 }\n";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var fail_once = lish.fail_once.FailOnceAllocator.init(arena.allocator(), fail_index);
+        const table = try LineTable.build(source, arena.allocator());
+        const found = collect(source, table, fail_once.allocator()) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try testing.expectEqual(@as(usize, 1), found.len);
+        if (!fail_once.failed) break;
+    }
+
+    const unlexable = try tokensOrNone("::main\n{ unclosed\n", testing.allocator);
+    defer testing.allocator.free(unlexable);
+    try testing.expectEqual(@as(usize, 0), unlexable.len);
 }

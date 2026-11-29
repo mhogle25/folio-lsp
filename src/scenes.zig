@@ -21,7 +21,7 @@ const SCENE_OP = "scene";
 
 /// Every `::name` in the document, with the byte span of the name.
 pub fn declarations(source: []const u8, allocator: Allocator) Allocator.Error![]Declaration {
-    const tokens = folio.lexer.tokenize(source, allocator) catch return allocator.alloc(Declaration, 0);
+    const tokens = try blocks.tokensOrNone(source, allocator);
     defer allocator.free(tokens);
 
     var out: std.ArrayListUnmanaged(Declaration) = .empty;
@@ -44,7 +44,7 @@ pub fn references(source: []const u8, table: LineTable, allocator: Allocator) Al
     const blks = try blocks.collect(source, table, allocator);
     defer allocator.free(blks);
     for (blks) |block| {
-        const root = lish.parser.parse(allocator, block.text) catch continue;
+        const root = try lish.parser.parse(allocator, block.text);
         try walk(root, block.start, &out, allocator);
     }
     return out.toOwnedSlice(allocator);
@@ -190,4 +190,21 @@ test "sceneCompletionStart detects a scene name being typed" {
     try testing.expectEqual(@as(?u32, null), sceneCompletionStart("scene \"x\" ", 10));
     // a different op
     try testing.expectEqual(@as(?u32, null), sceneCompletionStart("say \"hi", 7));
+}
+
+test "references never drop a jump: they find it or fail with OutOfMemory" {
+    const source = "::main\n%{ scene \"shop\" }\n::shop\nHi.\n";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var fail_once = lish.fail_once.FailOnceAllocator.init(arena.allocator(), fail_index);
+        const table = try LineTable.build(source, arena.allocator());
+        const found = references(source, table, fail_once.allocator()) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try testing.expectEqual(@as(usize, 1), found.len);
+        if (!fail_once.failed) break;
+    }
 }

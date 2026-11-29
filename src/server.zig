@@ -121,20 +121,22 @@ pub const Server = struct {
 
     /// lish core plus folio's own ops (folio exposes them as `--dump-ops` JSON,
     /// loaded in process), built lazily on first feature use.
-    fn ensureRegistry(server: *Server) std.mem.Allocator.Error!*LishRegistry {
+    fn ensureRegistry(server: *Server) !*LishRegistry {
         if (server.registry != null) return &server.registry.?;
 
         var registry = try LishRegistry.init(server.allocator);
+        errdefer registry.deinit();
         var dump: std.Io.Writer.Allocating = .init(server.allocator);
         defer dump.deinit();
-        // A dump failure just leaves the writer with lish core, never a crash.
-        if (folio.dumpOps(&dump.writer, server.allocator)) |_| {
-            _ = registry.loadVocabulary(dump.written()) catch {};
-        } else |_| {}
+        folio.dumpOps(&dump.writer, server.allocator) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |other| return other,
+        };
+        _ = try registry.loadVocabulary(dump.written());
         server.registry = registry;
 
         // Layer game-specific host ops from configured / auto-discovered files.
-        const merged = core.loadVocabularies(NAME, PROJECT_VOCABULARY_FILE, server.io, server.log, server.allocator, &server.registry.?, server.vocabulary_specs.items, server.roots.items);
+        const merged = try core.loadVocabularies(NAME, PROJECT_VOCABULARY_FILE, server.io, server.log, server.allocator, &server.registry.?, server.vocabulary_specs.items, server.roots.items);
         server.host_ops_loaded = merged > 0;
         return &server.registry.?;
     }
@@ -799,4 +801,25 @@ test "initialize that can't record its workspace answers internal_error and stay
     const message = try firstMessage(arena.allocator(), out.buffered());
     try expectJson("{\"code\":-32603,\"message\":\"OutOfMemory\"}", message.object.get("error"));
     try std.testing.expectEqual(core.State.uninitialized, server.state);
+}
+
+test "the registry has folio's own ops, or building it fails with OutOfMemory" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var fail_once = lish.fail_once.FailOnceAllocator.init(std.testing.allocator, fail_index);
+        var out_buffer: [64]u8 = undefined;
+        var out = std.Io.Writer.fixed(&out_buffer);
+        var log_buffer: [64]u8 = undefined;
+        var log = std.Io.Writer.fixed(&log_buffer);
+        var server = Server.init(fail_once.allocator(), &out, &log);
+        defer server.deinit();
+        server.io = std.testing.io;
+
+        const registry = server.ensureRegistry() catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try std.testing.expect(registry.classifyOperator("scene") != .unknown);
+        if (!fail_once.failed) break;
+    }
 }

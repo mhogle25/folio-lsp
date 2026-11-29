@@ -35,7 +35,7 @@ pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_o
     const blks = try blocks.collect(source, table, allocator);
     defer allocator.free(blks);
     for (blks) |block| {
-        const root = lish.parser.parse(allocator, block.text) catch continue;
+        const root = try lish.parser.parse(allocator, block.text);
 
         var block_diags: std.ArrayList(Diagnostic) = .empty;
         defer block_diags.deinit(allocator);
@@ -175,4 +175,23 @@ test "unclosed brace yields a folio error at the offending brace" {
     const pos = table.position(diags[0].start_byte);
     try testing.expectEqual(@as(u32, 1), pos.line);
     try testing.expectEqual(folio.token.BLOCK_OPEN, src[diags[0].start_byte]);
+}
+
+test "diagnostics never lose a block's error: they report it or fail with OutOfMemory" {
+    var registry = try LishRegistry.init(testing.allocator);
+    defer registry.deinit();
+    const source = "::main\n{ (concat \"a\" }\n";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var fail_once = lish.fail_once.FailOnceAllocator.init(arena.allocator(), fail_index);
+        const table = try LineTable.build(source, arena.allocator());
+        const found = collect(source, &registry, false, table, fail_once.allocator()) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try testing.expectEqual(@as(usize, 1), found.len);
+        if (!fail_once.failed) break;
+    }
 }
