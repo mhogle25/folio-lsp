@@ -6,6 +6,7 @@ const lish = @import("lish");
 const folio = @import("folio");
 const lish_lsp = @import("lish_lsp");
 
+const tok = lish.token;
 const core = lish_lsp.server_core;
 const document_store = lish_lsp.document_store;
 const lish_registry = lish_lsp.lish_registry;
@@ -22,6 +23,10 @@ pub const LishRegistry = lish_registry.LishRegistry;
 
 /// Auto-discovered per-project host vocabulary (a game's `--dump-ops` output).
 const PROJECT_VOCABULARY_FILE = "folio.ops.json";
+
+const LINE_BREAKS = [_]u8{ tok.NEWLINE, tok.CARRIAGE_RETURN };
+/// A scene jump names its scene in a lish string, which these end or escape.
+const STRING_BREAKERS = [_]u8{ tok.QUOTE_DOUBLE, tok.BACKSLASH };
 
 pub const Server = struct {
     pub const NAME = "folio-lsp";
@@ -132,7 +137,7 @@ pub const Server = struct {
             error.WriteFailed => return error.OutOfMemory,
             else => |other| return other,
         };
-        _ = try registry.loadVocabulary(dump.written());
+        _ = try registry.loadVocabulary(dump.written(), null);
         server.registry = registry;
 
         // Layer game-specific host ops from configured / auto-discovered files.
@@ -265,6 +270,7 @@ pub const Server = struct {
 
         const dc = (try server.docCursor(params, a)) orelse return server.sendNull(id);
         const new_name = newNameOf(params) orelse return server.sendNull(id);
+        if (try sceneNameProblem(a, new_name)) |problem| return server.sendError(id, .invalid_params, problem);
         const decls = try scenes.declarations(dc.source, a);
         const refs = try scenes.references(dc.source, dc.table, a);
         const name = sceneNameAt(decls, refs, dc.cursor) orelse return server.sendNull(id);
@@ -451,6 +457,18 @@ fn locationOf(uri: []const u8, table: LineTable, start_byte: u32, end_byte: u32)
 }
 
 /// The `newName` string from a rename request.
+fn sceneNameProblem(allocator: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    // The name has to read back the same from its `::name` line and from `scene "name"`.
+    if (name.len == 0) return "an empty name can't be a scene name";
+    if (std.mem.findAny(u8, name, &LINE_BREAKS) != null) return "a name with a line break can't be a scene name";
+    if (std.mem.trim(u8, name, &std.ascii.whitespace).len != name.len) {
+        return try std.fmt.allocPrint(allocator, "'{s}' can't be a scene name: it starts or ends with whitespace", .{name});
+    }
+
+    const index = std.mem.findAny(u8, name, &STRING_BREAKERS) orelse return null;
+    return try std.fmt.allocPrint(allocator, "'{s}' can't be a scene name: it contains '{c}'", .{ name, name[index] });
+}
+
 fn newNameOf(params: ?std.json.Value) ?[]const u8 {
     const p = params orelse return null;
     if (p != .object) return null;
@@ -657,6 +675,46 @@ test "rename a scene rewrites its declaration and every jump" {
     try std.testing.expectEqual(@as(usize, 1), changes.count());
     const edits = changes.get("file:///x.folio") orelse return error.TestExpectedField;
     try std.testing.expectEqual(@as(usize, 2), edits.array.items.len);
+}
+
+test "rename refuses a name that wouldn't read back the same, and keeps one with an inner space" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buffer: [8192]u8 = undefined;
+    const text = "::main\n%{ scene \"shop\" } a\n::shop\nHi.\n";
+
+    const cases = [_]struct { new_name: []const u8, message: []const u8 }{
+        .{ .new_name = "", .message = "an empty name can't be a scene name" },
+        .{ .new_name = "mar\nket", .message = "a name with a line break can't be a scene name" },
+        .{ .new_name = "market\r", .message = "a name with a line break can't be a scene name" },
+        .{ .new_name = " market", .message = "' market' can't be a scene name: it starts or ends with whitespace" },
+        .{ .new_name = "market\t", .message = "'market\t' can't be a scene name: it starts or ends with whitespace" },
+        .{ .new_name = "mar\"ket", .message = "'mar\"ket' can't be a scene name: it contains '\"'" },
+        .{ .new_name = "mar\\ket", .message = "'mar\\ket' can't be a scene name: it contains '\\'" },
+    };
+    for (cases) |case| {
+        var request: std.Io.Writer.Allocating = .init(arena.allocator());
+        try std.json.Stringify.value(.{
+            .jsonrpc = "2.0",
+            .id = 2,
+            .method = "textDocument/rename",
+            .params = .{ .textDocument = .{ .uri = "file:///x.folio" }, .position = .{ .line = 2, .character = 3 }, .newName = case.new_name },
+        }, .{}, &request.writer);
+
+        const out = try runRequest(arena.allocator(), &out_buffer, text, request.written());
+        const reply_error = (try firstMessage(arena.allocator(), out)).object.get("error") orelse return error.TestExpectedField;
+        try std.testing.expectEqual(@as(i64, @backingInt(core.ErrorCode.invalid_params)), reply_error.object.get("code").?.integer);
+        try std.testing.expectEqualStrings(case.message, reply_error.object.get("message").?.string);
+    }
+
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buffer,
+        text,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":2,\"character\":3},\"newName\":\"the shop\"}}",
+    );
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "\"newText\":\"the shop\""));
 }
 
 test "references list every jump, and the declaration only when asked" {
