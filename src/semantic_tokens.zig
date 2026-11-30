@@ -43,10 +43,6 @@ const TYPE_KEYWORD = typeIndex("keyword");
 /// Byte offset of `value` within `source`. folio's lexer returns token values as
 /// sub-slices of the source (scene names, string bodies), so pointer arithmetic
 /// recovers their exact byte position even though tokens carry only line/column.
-fn offsetOf(source: []const u8, value: []const u8) u32 {
-    return @intCast(@intFromPtr(value.ptr) - @intFromPtr(source.ptr));
-}
-
 fn lessByStart(_: void, a: Token, b: Token) bool {
     return a.start < b.start;
 }
@@ -66,7 +62,7 @@ fn structureTokens(source: []const u8, allocator: Allocator) Allocator.Error![]T
             .scene_decl => {
                 // `::` sigil, then the trimmed scene name (a source sub-slice).
                 try out.append(allocator, .{ .start = start, .end = start + 2, .type_index = TYPE_KEYWORD });
-                const name_start = offsetOf(source, t.value);
+                const name_start: u32 = @intCast(folio.lexer.offsetOf(source, t.value));
                 try out.append(allocator, .{ .start = name_start, .end = name_start + @as(u32, @intCast(t.value.len)), .type_index = TYPE_FUNCTION });
             },
             .beat_break => {
@@ -74,7 +70,7 @@ fn structureTokens(source: []const u8, allocator: Allocator) Allocator.Error![]T
             },
             .instant_string, .char_string => {
                 // Whole literal: sigil + open quote + body + close quote.
-                const body_start = offsetOf(source, t.value);
+                const body_start: u32 = @intCast(folio.lexer.offsetOf(source, t.value));
                 const literal_end = body_start + @as(u32, @intCast(t.value.len)) + 1;
                 const mode = if (t.token_type == .instant_string) modBit("instant") else modBit("typewriter");
                 try out.append(allocator, .{ .start = start, .end = literal_end, .type_index = TYPE_STRING, .modifiers = mode });

@@ -28,7 +28,7 @@ pub fn declarations(source: []const u8, allocator: Allocator) Allocator.Error![]
     errdefer out.deinit(allocator);
     for (tokens) |t| {
         if (t.token_type != .scene_decl) continue;
-        const start: u32 = @intCast(@intFromPtr(t.value.ptr) - @intFromPtr(source.ptr));
+        const start: u32 = @intCast(folio.lexer.offsetOf(source, t.value));
         try out.append(allocator, .{ .name = t.value, .name_start = start, .name_end = start + @as(u32, @intCast(t.value.len)) });
     }
     return out.toOwnedSlice(allocator);

@@ -1,6 +1,7 @@
-//! folio diagnostics: lish parse errors inside `{...}` blocks (offset into the
-//! folio document) and unknown-op warnings (when a host vocabulary is loaded),
-//! plus a coarse error when the folio document itself won't lex.
+//! folio diagnostics: every mistake folio's own compiler finds (a lex error, the
+//! scene rules, escapes, and lish mistakes inside `{...}` blocks, all placed in
+//! the folio document), plus unknown-op warnings (when a host vocabulary is
+//! loaded) and unknown-scene warnings.
 
 const std = @import("std");
 const lish = @import("lish");
@@ -21,33 +22,40 @@ pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_o
     var out: std.ArrayList(Diagnostic) = .empty;
     errdefer out.deinit(allocator);
 
-    // A document that won't lex gets one diagnostic at the offending token;
-    // without a token stream there are no blocks to inspect.
-    var err_offset: usize = 0;
-    if (folio.lexer.tokenizeReporting(source, allocator, &err_offset)) |toks| {
-        allocator.free(toks);
-    } else |err| {
-        const start: u32 = @intCast(err_offset);
-        try out.append(allocator, .{ .start_byte = start, .end_byte = lineEndFrom(source, start), .severity = .err, .message = folioLexMessage(err) });
-        return out.toOwnedSlice(allocator);
-    }
+    try collectCompileErrors(source, &out, allocator);
 
-    const blks = try blocks.collect(source, allocator);
-    defer allocator.free(blks);
-    for (blks) |block| {
-        const root = try lish.parser.parse(allocator, block.text);
-
-        var block_diags: std.ArrayList(Diagnostic) = .empty;
-        defer block_diags.deinit(allocator);
-        try lish_lsp.diagnostics.collect(root, &block_diags, allocator);
-        for (block_diags.items) |d| try out.append(allocator, offset(d, block.start));
-
-        if (warn_unknown_ops) try collectUnknownOps(root, block, registry, &out, allocator);
+    if (warn_unknown_ops) {
+        const blks = try blocks.collect(source, allocator);
+        defer allocator.free(blks);
+        for (blks) |block| try collectUnknownOps(try lish.parser.parse(allocator, block.text), block, registry, &out, allocator);
     }
 
     try collectUnknownScenes(source, &out, allocator);
 
     return out.toOwnedSlice(allocator);
+}
+
+fn collectCompileErrors(source: []const u8, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
+    // Builds the whole programme just to read its errors; lish has no check-only validation yet (roadmap).
+    var result = try folio.compileSource(source, allocator);
+    switch (result) {
+        .ok => |*programme| programme.deinit(),
+        .err => |*errors| {
+            defer errors.deinit();
+            for (errors.items()) |problem| try out.append(allocator, try diagnosticOf(source, problem, allocator));
+        },
+    }
+}
+
+fn diagnosticOf(source: []const u8, problem: folio.programme.CompileError, allocator: Allocator) Allocator.Error!Diagnostic {
+    // A mistake with no one place, like a missing `::main`, marks the first line.
+    const span = problem.span orelse folio.programme.Span{ .start = 0, .end = lineEndFrom(source, 0) };
+    return .{
+        .start_byte = @intCast(span.start),
+        .end_byte = @intCast(span.end),
+        .severity = .err,
+        .message = try allocator.dupe(u8, problem.message),
+    };
 }
 
 /// Warn on a `scene "x"` jump where no `::x` declaration exists in the document.
@@ -91,22 +99,9 @@ fn collectUnknownOps(root: *const lish.ast.AstNode, block: blocks.Block, registr
     }
 }
 
-fn offset(d: Diagnostic, by: u32) Diagnostic {
-    return .{ .start_byte = d.start_byte + by, .end_byte = d.end_byte + by, .severity = d.severity, .message = d.message };
-}
-
 fn lineEndFrom(source: []const u8, from: u32) u32 {
     const nl = std.mem.indexOfScalar(u8, source[from..], folio.token.NEWLINE) orelse return @intCast(source.len);
     return from + @as(u32, @intCast(nl));
-}
-
-fn folioLexMessage(err: anyerror) []const u8 {
-    return switch (err) {
-        error.UnclosedBrace => "unclosed '{' block",
-        error.UnclosedString => "unclosed sigil string",
-        error.EmptySceneName => "scene marker '::' needs a name",
-        else => "folio syntax error",
-    };
 }
 
 const testing = std.testing;
@@ -174,6 +169,26 @@ test "unclosed brace yields a folio error at the offending brace" {
     const pos = table.position(diags[0].start_byte);
     try testing.expectEqual(@as(u32, 1), pos.line);
     try testing.expectEqual(folio.token.BLOCK_OPEN, src[diags[0].start_byte]);
+}
+
+test "the editor shows folio's own mistakes in folio's words, a missing main on the first line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source = "Early.\n::shop\n#\"a\\q\"\n::shop\nB\n";
+    const diags = try collectStd(source, false, arena.allocator());
+
+    const expected = [_]struct { message: []const u8, marks: []const u8 }{
+        .{ .message = "this comes before the first scene, so it is never shown", .marks = "Early." },
+        .{ .message = "unknown escape sequence: \\q", .marks = "\\q" },
+        .{ .message = "scene 'shop' is already defined at 2:1", .marks = "::shop" },
+        .{ .message = "there is no '::main' scene, where the story starts", .marks = "Early." },
+    };
+    try testing.expectEqual(expected.len, diags.len);
+    for (expected, diags) |want, diag| {
+        try testing.expectEqualStrings(want.message, diag.message);
+        try testing.expectEqualStrings(want.marks, source[diag.start_byte..diag.end_byte]);
+        try testing.expectEqual(lish_lsp.diagnostics.Severity.err, diag.severity);
+    }
 }
 
 test "diagnostics never lose a block's error: they report it or fail with OutOfMemory" {
