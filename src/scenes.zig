@@ -54,9 +54,9 @@ fn walk(node: *const AstNode, block_start: u32, out: *std.ArrayListUnmanaged(Ref
     switch (node.body) {
         .expression => |expr| {
             if (sceneArg(expr)) |arg| try out.append(allocator, .{
-                .name = arg.body.value_literal.string,
-                .start = arg.position.start + 1 + block_start,
-                .end = arg.position.end - 1 + block_start,
+                .name = arg.name,
+                .start = arg.node.position.start + 1 + block_start,
+                .end = arg.node.position.end - 1 + block_start,
             });
             try walk(expr.id, block_start, out, allocator);
             for (expr.args) |a| try walk(a, block_start, out, allocator);
@@ -66,22 +66,31 @@ fn walk(node: *const AstNode, block_start: u32, out: *std.ArrayListUnmanaged(Ref
     }
 }
 
-/// The quoted-string first argument of a `scene` call, or null. Its position
-/// includes both quotes; a reference spans only the name between them.
-fn sceneArg(expr: lish.ast.AstExpression) ?*const AstNode {
-    if (!isBareIdent(expr.id, SCENE_OP)) return null;
+/// A `scene` call's quoted-string first argument: its node, whose position
+/// includes both quotes (a reference spans only the name between them), and the name.
+const SceneArgument = struct {
+    node: *const AstNode,
+    name: []const u8,
+};
+
+fn sceneArg(expr: lish.ast.AstExpression) ?SceneArgument {
+    const op = lish_lsp.ast_walk.bareIdentifierName(expr.id) orelse return null;
+    if (!std.mem.eql(u8, op, SCENE_OP)) return null;
     if (expr.args.len == 0) return null;
     const arg = expr.args[0];
-    return if (isQuotedString(arg)) arg else null;
+    return .{ .node = arg, .name = quotedString(arg) orelse return null };
 }
 
-fn isBareIdent(node: *const AstNode, name: []const u8) bool {
-    return node.body == .value_literal and node.body.value_literal == .string and
-        node.quote == null and std.mem.eql(u8, node.body.value_literal.string, name);
-}
-
-fn isQuotedString(node: *const AstNode) bool {
-    return node.body == .value_literal and node.body.value_literal == .string and node.quote != null;
+fn quotedString(node: *const AstNode) ?[]const u8 {
+    if (node.quote == null) return null;
+    const value = switch (node.body) {
+        .value_literal => |value| value,
+        else => return null,
+    };
+    return switch (value) {
+        .string => |text| text,
+        else => null,
+    };
 }
 
 /// If `cursor` (block-local) sits inside a string literal that is the argument
@@ -179,6 +188,13 @@ test "references span the text between the quotes, even with an escaped quote in
     try testing.expectEqual(@as(usize, 1), refs.len);
     try testing.expectEqualStrings("say \"hi\"", refs[0].name);
     try testing.expectEqualStrings("say \\\"hi\\\"", source[refs[0].start..refs[0].end]);
+}
+
+test "an unquoted scene argument is not a jump" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const refs = try references("::main\n{ scene shop }\n::shop\n", arena.allocator());
+    try testing.expectEqual(@as(usize, 0), refs.len);
 }
 
 test "sceneCompletionStart detects a scene name being typed" {

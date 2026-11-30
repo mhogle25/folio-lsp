@@ -41,7 +41,7 @@ pub const Server = struct {
     /// Filesystem io, set by `main`; used to read configured vocabulary files.
     io: std.Io = undefined,
     /// lish core + folio's own ops + configured host vocabularies, built lazily.
-    registry: ?LishRegistry = null,
+    registry: ?*LishRegistry = null,
     /// Workspace roots from `initialize`. Owned by `allocator`.
     roots: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Host vocabulary file specs from `initializationOptions`. Owned by `allocator`.
@@ -61,7 +61,10 @@ pub const Server = struct {
 
     pub fn deinit(server: *Server) void {
         server.documents.deinit();
-        if (server.registry) |*registry| registry.deinit();
+        if (server.registry) |registry| {
+            registry.deinit();
+            server.allocator.destroy(registry);
+        }
         for (server.roots.items) |root| server.allocator.free(root);
         server.roots.deinit(server.allocator);
         for (server.vocabulary_specs.items) |spec| server.allocator.free(spec);
@@ -127,9 +130,11 @@ pub const Server = struct {
     /// lish core plus folio's own ops (folio exposes them as `--dump-ops` JSON,
     /// loaded in process), built lazily on first feature use.
     fn ensureRegistry(server: *Server) !*LishRegistry {
-        if (server.registry != null) return &server.registry.?;
+        if (server.registry) |registry| return registry;
 
-        var registry = try LishRegistry.init(server.allocator);
+        const registry = try server.allocator.create(LishRegistry);
+        errdefer server.allocator.destroy(registry);
+        registry.* = try LishRegistry.init(server.allocator);
         errdefer registry.deinit();
         var dump: std.Io.Writer.Allocating = .init(server.allocator);
         defer dump.deinit();
@@ -138,12 +143,12 @@ pub const Server = struct {
             else => |other| return other,
         };
         _ = try registry.loadVocabulary(dump.written(), null);
-        server.registry = registry;
 
         // Layer game-specific host ops from configured / auto-discovered files.
-        const merged = try core.loadVocabularies(NAME, PROJECT_VOCABULARY_FILE, server.io, server.log, server.allocator, &server.registry.?, server.vocabulary_specs.items, server.roots.items);
+        const merged = try core.loadVocabularies(NAME, PROJECT_VOCABULARY_FILE, server.io, server.log, server.allocator, registry, server.vocabulary_specs.items, server.roots.items);
         server.host_ops_loaded = merged > 0;
-        return &server.registry.?;
+        server.registry = registry;
+        return registry;
     }
 
     fn handleSemanticTokensFull(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
@@ -368,18 +373,14 @@ pub const Server = struct {
     }
 
     fn handleDidChange(server: *Server, params: ?std.json.Value) !void {
-        const p = params orelse return;
-        if (p != .object) return;
-        const td = p.object.get("textDocument") orelse return;
-        if (td != .object) return;
-        const uri = core.stringField(td.object, "uri") orelse return;
-        const changes = p.object.get("contentChanges") orelse return;
-        if (changes != .array or changes.array.items.len == 0) return;
+        const object = core.asObject(params) orelse return;
+        const text_document = core.objectField(object, "textDocument") orelse return;
+        const uri = core.stringField(text_document, "uri") orelse return;
+        const changes = core.arrayField(object, "contentChanges") orelse return;
+        if (changes.len == 0) return;
         // Full sync (kind 1): take the last change's `text`.
-        const last = changes.array.items[changes.array.items.len - 1];
-        if (last != .object) return;
-        const text = core.stringField(last.object, "text") orelse return;
-        try server.documents.replace(uri, text, core.versionField(td.object));
+        const text = core.stringField(core.asObject(changes[changes.len - 1]) orelse return, "text") orelse return;
+        try server.documents.replace(uri, text, core.versionField(text_document));
         try server.publishDiagnostics(uri);
     }
 
@@ -427,11 +428,7 @@ pub const Server = struct {
 };
 
 fn textDocumentOf(params: ?std.json.Value) ?std.json.ObjectMap {
-    const p = params orelse return null;
-    if (p != .object) return null;
-    const td = p.object.get("textDocument") orelse return null;
-    if (td != .object) return null;
-    return td.object;
+    return core.objectField(core.asObject(params) orelse return null, "textDocument");
 }
 
 fn refContaining(refs: []const scenes.Reference, cursor: u32) ?scenes.Reference {
@@ -470,20 +467,13 @@ fn sceneNameProblem(allocator: std.mem.Allocator, name: []const u8) std.mem.Allo
 }
 
 fn newNameOf(params: ?std.json.Value) ?[]const u8 {
-    const p = params orelse return null;
-    if (p != .object) return null;
-    const v = p.object.get("newName") orelse return null;
-    return if (v == .string) v.string else null;
+    return core.stringField(core.asObject(params) orelse return null, "newName");
 }
 
 /// `context.includeDeclaration` from a references request (defaults to true).
 fn includeDeclaration(params: ?std.json.Value) bool {
-    const p = params orelse return true;
-    if (p != .object) return true;
-    const ctx = p.object.get("context") orelse return true;
-    if (ctx != .object) return true;
-    const inc = ctx.object.get("includeDeclaration") orelse return true;
-    return if (inc == .bool) inc.bool else true;
+    const context = core.objectField(core.asObject(params) orelse return true, "context") orelse return true;
+    return core.boolField(context, "includeDeclaration") orelse true;
 }
 
 /// The first message in `out`, read back with the real framing reader.
