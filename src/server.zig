@@ -179,7 +179,7 @@ pub const Server = struct {
 
     fn locate(server: *Server, params: ?std.json.Value, arena: std.mem.Allocator) !?Located {
         const dc = (try server.docCursor(params, arena)) orelse return null;
-        const blks = try blocks.collect(dc.source, dc.table, arena);
+        const blks = try blocks.collect(dc.source, arena);
         const block = blocks.containing(blks, dc.cursor) orelse return null;
         return .{ .block = block, .cursor = dc.cursor, .table = dc.table, .source = dc.source };
     }
@@ -228,7 +228,7 @@ pub const Server = struct {
         const a = arena.allocator();
 
         const dc = (try server.docCursor(params, a)) orelse return server.sendNull(id);
-        const refs = try scenes.references(dc.source, dc.table, a);
+        const refs = try scenes.references(dc.source, a);
         const ref = refContaining(refs, dc.cursor) orelse return server.sendNull(id);
         const decls = try scenes.declarations(dc.source, a);
         const decl = declNamed(decls, ref.name) orelse return server.sendNull(id);
@@ -246,7 +246,7 @@ pub const Server = struct {
 
         const dc = (try server.docCursor(params, a)) orelse return server.sendResult(id, &[_]lsp.Location{});
         const decls = try scenes.declarations(dc.source, a);
-        const refs = try scenes.references(dc.source, dc.table, a);
+        const refs = try scenes.references(dc.source, a);
         const name = sceneNameAt(decls, refs, dc.cursor) orelse return server.sendResult(id, &[_]lsp.Location{});
 
         var locations: std.ArrayList(lsp.Location) = .empty;
@@ -272,7 +272,7 @@ pub const Server = struct {
         const new_name = newNameOf(params) orelse return server.sendNull(id);
         if (try sceneNameProblem(a, new_name)) |problem| return server.sendError(id, .invalid_params, problem);
         const decls = try scenes.declarations(dc.source, a);
-        const refs = try scenes.references(dc.source, dc.table, a);
+        const refs = try scenes.references(dc.source, a);
         const name = sceneNameAt(decls, refs, dc.cursor) orelse return server.sendNull(id);
 
         const Span = struct { start: u32, end: u32 };
@@ -400,7 +400,7 @@ pub const Server = struct {
 
         const registry = try server.ensureRegistry();
         const table = try LineTable.build(doc.text, a);
-        const diags = try diagnostics_mod.collect(doc.text, registry, server.host_ops_loaded, table, a);
+        const diags = try diagnostics_mod.collect(doc.text, registry, server.host_ops_loaded, a);
 
         try server.sendNotification("textDocument/publishDiagnostics", lsp.PublishDiagnosticsParams{
             .uri = uri,
@@ -654,6 +654,23 @@ test "completion outside any block returns an empty list" {
             "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":2}}}",
     );
     try std.testing.expect(std.mem.indexOf(u8, out, "\"result\":[]") != null);
+}
+
+test "hover in a block after non-ASCII dialogue is placed by UTF-16 units" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out_buffer: [8192]u8 = undefined;
+
+    // `\u{e9}t\u{e9} \u{1f600} { ` is 9 UTF-16 units (the emoji is two), so `concat` starts at character 9.
+    const out = try runRequest(
+        arena.allocator(),
+        &out_buffer,
+        "::s\n\u{e9}t\u{e9} \u{1f600} { concat \"a\" \"b\" }\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///x.folio\"},\"position\":{\"line\":1,\"character\":10}}}",
+    );
+    try std.testing.expect(std.mem.find(u8, out, "concat") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"range\":{\"start\":{\"line\":1,\"character\":9},\"end\":{\"line\":1,\"character\":15}}") != null);
 }
 
 test "rename a scene rewrites its declaration and every jump" {

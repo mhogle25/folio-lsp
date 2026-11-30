@@ -7,10 +7,8 @@
 const std = @import("std");
 const lish = @import("lish");
 const folio = @import("folio");
-const lish_lsp = @import("lish_lsp");
 
 const tok = folio.token;
-const LineTable = lish_lsp.diagnostics.LineTable;
 const Token = folio.token.Token;
 const TokenType = folio.token.TokenType;
 
@@ -49,7 +47,7 @@ pub fn tokensOrNone(source: []const u8, allocator: std.mem.Allocator) std.mem.Al
     };
 }
 
-pub fn collect(source: []const u8, table: LineTable, allocator: std.mem.Allocator) ![]Block {
+pub fn collect(source: []const u8, allocator: std.mem.Allocator) ![]Block {
     const tokens = try tokensOrNone(source, allocator);
     defer allocator.free(tokens);
 
@@ -58,9 +56,7 @@ pub fn collect(source: []const u8, table: LineTable, allocator: std.mem.Allocato
 
     for (tokens) |t| {
         if (!isBlock(t.token_type)) continue;
-        // folio lexer line/col are 1-indexed; LineTable is 0-indexed.
-        const token_start = table.byteAt(t.line - 1, t.column - 1);
-        const brace = token_start + braceOffset(t.token_type);
+        const brace: u32 = @intCast(t.start + braceOffset(t.token_type));
         if (brace >= source.len or source[brace] != tok.BLOCK_OPEN) continue;
         const content_start = brace + 1;
         const boundary = lish.findExpressionBoundary(source[content_start..], tok.BLOCK_OPEN, tok.BLOCK_CLOSE) orelse continue;
@@ -99,8 +95,7 @@ test "collect finds each block's lish content with byte-precise ranges" {
         "%{ scene market }\n" ++
         ";;\n";
 
-    const table = try LineTable.build(source, a);
-    const blocks = try collect(source, table, a);
+    const blocks = try collect(source, a);
 
     try testing.expectEqual(@as(usize, 3), blocks.len);
     try testing.expectEqualStrings(" delay medium ", blocks[0].text);
@@ -110,6 +105,18 @@ test "collect finds each block's lish content with byte-precise ranges" {
     for (blocks) |b| try testing.expectEqualStrings(b.text, source[b.start..b.end]);
 }
 
+test "a block after a sigil string or non-ASCII dialogue is still found" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source = "::main\n#\"hi\" { say 1 }\n\u{e9}t\u{e9} \u{1f600} %{ say 2 }\n";
+
+    const blocks = try collect(source, arena.allocator());
+    try testing.expectEqual(@as(usize, 2), blocks.len);
+    try testing.expectEqualStrings(" say 1 ", blocks[0].text);
+    try testing.expectEqualStrings(" say 2 ", blocks[1].text);
+    for (blocks) |block| try testing.expectEqualStrings(block.text, source[block.start..block.end]);
+}
+
 test "collect never drops a block: it finds it or fails with OutOfMemory; a file that won't lex has none" {
     const source = "::s\n{ say 1 }\n";
     var fail_index: usize = 0;
@@ -117,8 +124,7 @@ test "collect never drops a block: it finds it or fails with OutOfMemory; a file
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var fail_once = lish.fail_once.FailOnceAllocator.init(arena.allocator(), fail_index);
-        const table = try LineTable.build(source, arena.allocator());
-        const found = collect(source, table, fail_once.allocator()) catch |err| {
+        const found = collect(source, fail_once.allocator()) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };

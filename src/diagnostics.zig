@@ -17,7 +17,7 @@ const LishRegistry = lish_lsp.lish_registry.LishRegistry;
 /// Collect every diagnostic for the folio document, as folio-absolute byte
 /// spans. `warn_unknown_ops` should be set only when a host vocabulary is
 /// loaded, so an unconfigured project doesn't flag its (real) host ops.
-pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_ops: bool, table: LineTable, allocator: Allocator) Allocator.Error![]Diagnostic {
+pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_ops: bool, allocator: Allocator) Allocator.Error![]Diagnostic {
     var out: std.ArrayList(Diagnostic) = .empty;
     errdefer out.deinit(allocator);
 
@@ -32,7 +32,7 @@ pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_o
         return out.toOwnedSlice(allocator);
     }
 
-    const blks = try blocks.collect(source, table, allocator);
+    const blks = try blocks.collect(source, allocator);
     defer allocator.free(blks);
     for (blks) |block| {
         const root = try lish.parser.parse(allocator, block.text);
@@ -45,16 +45,16 @@ pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_o
         if (warn_unknown_ops) try collectUnknownOps(root, block, registry, &out, allocator);
     }
 
-    try collectUnknownScenes(source, table, &out, allocator);
+    try collectUnknownScenes(source, &out, allocator);
 
     return out.toOwnedSlice(allocator);
 }
 
 /// Warn on a `scene "x"` jump where no `::x` declaration exists in the document.
-fn collectUnknownScenes(source: []const u8, table: LineTable, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
+fn collectUnknownScenes(source: []const u8, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
     const decls = try scenes.declarations(source, allocator);
     defer allocator.free(decls);
-    const refs = try scenes.references(source, table, allocator);
+    const refs = try scenes.references(source, allocator);
     defer allocator.free(refs);
 
     for (refs) |ref| {
@@ -114,8 +114,7 @@ const testing = std.testing;
 fn collectStd(source: []const u8, warn_unknown: bool, a: Allocator) ![]Diagnostic {
     var registry = try LishRegistry.init(a);
     defer registry.deinit();
-    const table = try LineTable.build(source, a);
-    return collect(source, &registry, warn_unknown, table, a);
+    return collect(source, &registry, warn_unknown, a);
 }
 
 test "clean folio document yields no diagnostics" {
@@ -186,8 +185,7 @@ test "diagnostics never lose a block's error: they report it or fail with OutOfM
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var fail_once = lish.fail_once.FailOnceAllocator.init(arena.allocator(), fail_index);
-        const table = try LineTable.build(source, arena.allocator());
-        const found = collect(source, &registry, false, table, fail_once.allocator()) catch |err| {
+        const found = collect(source, &registry, false, fail_once.allocator()) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };

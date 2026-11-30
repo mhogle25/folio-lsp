@@ -53,7 +53,7 @@ fn lessByStart(_: void, a: Token, b: Token) bool {
 
 // Scene `::` and beat `;;` are keywords; the scene name is a function (a
 // navigable label); sigil strings are strings tagged with their render mode.
-fn structureTokens(source: []const u8, table: LineTable, allocator: Allocator) Allocator.Error![]Token {
+fn structureTokens(source: []const u8, allocator: Allocator) Allocator.Error![]Token {
     const tokens = try blocks_mod.tokensOrNone(source, allocator);
     defer allocator.free(tokens);
 
@@ -61,7 +61,7 @@ fn structureTokens(source: []const u8, table: LineTable, allocator: Allocator) A
     errdefer out.deinit(allocator);
 
     for (tokens) |t| {
-        const start = table.byteAt(t.line - 1, t.column - 1);
+        const start: u32 = @intCast(t.start);
         switch (t.token_type) {
             .scene_decl => {
                 // `::` sigil, then the trimmed scene name (a source sub-slice).
@@ -90,15 +90,15 @@ fn structureTokens(source: []const u8, table: LineTable, allocator: Allocator) A
 /// sorted by start: folio's structure tokens merged with the lish tokens from
 /// each `{...}` block (offset into the outer document). `registry` classifies
 /// the lish operators inside blocks.
-pub fn collect(source: []const u8, table: LineTable, registry: *const LishRegistry, allocator: Allocator) Allocator.Error![]Token {
+pub fn collect(source: []const u8, registry: *const LishRegistry, allocator: Allocator) Allocator.Error![]Token {
     var out: std.ArrayList(Token) = .empty;
     errdefer out.deinit(allocator);
 
-    const structure = try structureTokens(source, table, allocator);
+    const structure = try structureTokens(source, allocator);
     defer allocator.free(structure);
     try out.appendSlice(allocator, structure);
 
-    const blks = try blocks_mod.collect(source, table, allocator);
+    const blks = try blocks_mod.collect(source, allocator);
     defer allocator.free(blks);
     for (blks) |block| {
         const lish_tokens = try lish_lsp.semantic_tokens.collect(block.text, registry, null, .expression, allocator);
@@ -119,7 +119,7 @@ pub fn collect(source: []const u8, table: LineTable, registry: *const LishRegist
 /// Parse `source` and return LSP's delta-encoded semantic-token stream.
 pub fn encode(source: []const u8, registry: *const LishRegistry, allocator: Allocator) Allocator.Error![]u32 {
     const table = try LineTable.build(source, allocator);
-    const tokens = try collect(source, table, registry, allocator);
+    const tokens = try collect(source, registry, allocator);
     defer allocator.free(tokens);
     return lish_lsp.semantic_tokens.deltaEncode(tokens, table, allocator);
 }

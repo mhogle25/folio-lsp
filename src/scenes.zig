@@ -37,11 +37,11 @@ pub fn declarations(source: []const u8, allocator: Allocator) Allocator.Error![]
 /// Every `scene "..."` jump in a `{...}` block, with the string literal's span
 /// (folio-absolute). Non-literal arguments (a computed name) are not resolvable
 /// statically and are skipped.
-pub fn references(source: []const u8, table: LineTable, allocator: Allocator) Allocator.Error![]Reference {
+pub fn references(source: []const u8, allocator: Allocator) Allocator.Error![]Reference {
     var out: std.ArrayListUnmanaged(Reference) = .empty;
     errdefer out.deinit(allocator);
 
-    const blks = try blocks.collect(source, table, allocator);
+    const blks = try blocks.collect(source, allocator);
     defer allocator.free(blks);
     for (blks) |block| {
         const root = try lish.parser.parse(allocator, block.text);
@@ -162,7 +162,7 @@ test "references finds scene jumps with folio-absolute spans" {
     const a = arena.allocator();
     const source = "::main\nGo %{ scene \"shop\" } now.\n";
     const table = try LineTable.build(source, a);
-    const refs = try references(source, table, a);
+    const refs = try references(source, a);
     try testing.expectEqual(@as(usize, 1), refs.len);
     try testing.expectEqualStrings("shop", refs[0].name);
     // The span is the string content, offset to line 1 (inside the block).
@@ -175,8 +175,7 @@ test "references span the text between the quotes, even with an escaped quote in
     defer arena.deinit();
     const a = arena.allocator();
     const source = "::main\nGo %{ scene \"say \\\"hi\\\"\" } now.\n";
-    const table = try LineTable.build(source, a);
-    const refs = try references(source, table, a);
+    const refs = try references(source, a);
     try testing.expectEqual(@as(usize, 1), refs.len);
     try testing.expectEqualStrings("say \"hi\"", refs[0].name);
     try testing.expectEqualStrings("say \\\"hi\\\"", source[refs[0].start..refs[0].end]);
@@ -199,8 +198,7 @@ test "references never drop a jump: they find it or fail with OutOfMemory" {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var fail_once = lish.fail_once.FailOnceAllocator.init(arena.allocator(), fail_index);
-        const table = try LineTable.build(source, arena.allocator());
-        const found = references(source, table, fail_once.allocator()) catch |err| {
+        const found = references(source, fail_once.allocator()) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
