@@ -41,16 +41,9 @@ const TYPE_KEYWORD = typeIndex("keyword");
 /// Byte offset of `value` within `source`. folio's lexer returns token values as
 /// sub-slices of the source (scene names, string bodies), so pointer arithmetic
 /// recovers their exact byte position even though tokens carry only line/column.
-fn lessByStart(_: void, a: Token, b: Token) bool {
-    return a.start < b.start;
-}
-
 // Scene `::` and beat `;;` are keywords; the scene name is a function (a
 // navigable label); sigil strings are strings tagged with their render mode.
-fn structureTokens(source: []const u8, allocator: Allocator) Allocator.Error![]Token {
-    const tokens = try blocks_mod.tokensOrNone(source, allocator);
-    defer allocator.free(tokens);
-
+fn structureTokens(source: []const u8, tokens: []const folio.token.Token, allocator: Allocator) Allocator.Error![]Token {
     var out: std.ArrayList(Token) = .empty;
     errdefer out.deinit(allocator);
 
@@ -84,15 +77,15 @@ fn structureTokens(source: []const u8, allocator: Allocator) Allocator.Error![]T
 /// sorted by start: folio's structure tokens merged with the lish tokens from
 /// each `{...}` block (offset into the outer document). `registry` classifies
 /// the lish operators inside blocks.
-pub fn collect(source: []const u8, registry: *const LishRegistry, allocator: Allocator) Allocator.Error![]Token {
+pub fn collect(source: []const u8, tokens: []const folio.token.Token, registry: *const LishRegistry, allocator: Allocator) Allocator.Error![]Token {
     var out: std.ArrayList(Token) = .empty;
     errdefer out.deinit(allocator);
 
-    const structure = try structureTokens(source, allocator);
+    const structure = try structureTokens(source, tokens, allocator);
     defer allocator.free(structure);
     try out.appendSlice(allocator, structure);
 
-    const blks = try blocks_mod.collect(source, allocator);
+    const blks = try blocks_mod.collect(source, tokens, allocator);
     defer allocator.free(blks);
     for (blks) |block| {
         const lish_tokens = try lish_lsp.semantic_tokens.collect(block.text, registry, null, .expression, allocator);
@@ -106,14 +99,16 @@ pub fn collect(source: []const u8, registry: *const LishRegistry, allocator: All
         }
     }
 
-    std.mem.sort(Token, out.items, {}, lessByStart);
+    lish_lsp.sorting.sortByStart(Token, out.items);
     return out.toOwnedSlice(allocator);
 }
 
-/// Parse `source` and return LSP's delta-encoded semantic-token stream.
+/// Return LSP's delta-encoded semantic-token stream for `source`.
 pub fn encode(source: []const u8, registry: *const LishRegistry, allocator: Allocator) Allocator.Error![]u32 {
+    const lexed = try blocks_mod.lexOnce(source, allocator);
+    defer allocator.free(lexed.tokens);
     const table = try LineTable.build(source, allocator);
-    const tokens = try collect(source, registry, allocator);
+    const tokens = try collect(source, lexed.tokens, registry, allocator);
     defer allocator.free(tokens);
     return lish_lsp.semantic_tokens.deltaEncode(tokens, table, allocator);
 }
@@ -166,6 +161,24 @@ test "modifier bits follow the legend's order" {
     try testing.expectEqual(@as(u32, 1), modBit("instant"));
     try testing.expectEqual(@as(u32, 2), modBit("typewriter"));
     try testing.expectEqual(@as(u32, 4), modBit("deferred"));
+}
+
+test "collect returns structure and block tokens in source order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var registry = try LishRegistry.init(a);
+    defer registry.deinit();
+
+    // The block precedes the scene line: structure tokens are appended first,
+    // so they must be merged back into source order before delta encoding.
+    const source = "{ + 1 2 }\n::main\n";
+    const lexed = try blocks_mod.lexOnce(source, a);
+    defer a.free(lexed.tokens);
+    const tokens = try collect(source, lexed.tokens, &registry, a);
+    defer a.free(tokens);
+    try testing.expect(tokens.len > 2);
+    for (tokens[1..], 1..) |token, i| try testing.expect(tokens[i - 1].start <= token.start);
 }
 
 test "lish block tokens are offset into the outer folio document" {

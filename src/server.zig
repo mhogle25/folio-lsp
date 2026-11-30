@@ -8,9 +8,11 @@ const lish_lsp = @import("lish_lsp");
 
 const tok = lish.token;
 const core = lish_lsp.server_core;
+const textDocumentOf = core.textDocumentOf;
 const document_store = lish_lsp.document_store;
 const lish_registry = lish_lsp.lish_registry;
 const feature_encode = lish_lsp.feature_encode;
+const test_support = lish_lsp.test_support;
 const lsp = lish_lsp.lsp_types;
 const LineTable = lish_lsp.diagnostics.LineTable;
 const semantic_tokens = @import("semantic_tokens.zig");
@@ -166,27 +168,16 @@ pub const Server = struct {
         try server.sendResult(id, lsp.SemanticTokens{ .data = data });
     }
 
-    /// The document, cursor byte, and line table for a position request.
-    const DocCursor = struct { uri: []const u8, source: []const u8, table: LineTable, cursor: u32 };
-
-    fn docCursor(server: *Server, params: ?std.json.Value, arena: std.mem.Allocator) !?DocCursor {
-        const td = textDocumentOf(params) orelse return null;
-        const uri = core.stringField(td, "uri") orelse return null;
-        const doc = server.documents.get(uri) orelse return null;
-        const position = core.positionOf(params) orelse return null;
-        const table = try LineTable.build(doc.text, arena);
-        return .{ .uri = uri, .source = doc.text, .table = table, .cursor = table.byteAt(position.line, position.character) };
-    }
-
-    /// `docCursor` plus the `{...}` block the cursor sits in; null in folio prose,
+    /// `core.documentCursor` plus the `{...}` block the cursor sits in; null in folio prose,
     /// where the block-delegated features have nothing to say.
     const Located = struct { block: blocks.Block, cursor: u32, table: LineTable, source: []const u8 };
 
     fn locate(server: *Server, params: ?std.json.Value, arena: std.mem.Allocator) !?Located {
-        const dc = (try server.docCursor(params, arena)) orelse return null;
-        const blks = try blocks.collect(dc.source, arena);
-        const block = blocks.containing(blks, dc.cursor) orelse return null;
-        return .{ .block = block, .cursor = dc.cursor, .table = dc.table, .source = dc.source };
+        const document_cursor = (try core.documentCursor(&server.documents, params, arena)) orelse return null;
+        const tokens = try blocks.tokensAt(document_cursor.source, arena);
+        const blks = try blocks.collect(document_cursor.source, tokens, arena);
+        const block = blocks.containing(blks, document_cursor.cursor) orelse return null;
+        return .{ .block = block, .cursor = document_cursor.cursor, .table = document_cursor.table, .source = document_cursor.source };
     }
 
     fn handleCompletion(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
@@ -216,7 +207,7 @@ pub const Server = struct {
     /// Completion items for the document's scene names, replacing the partial
     /// text from `content_start` (folio-absolute) to the cursor.
     fn completeScenes(server: *Server, id: std.json.Value, loc: Located, content_start: u32, a: std.mem.Allocator) !void {
-        const decls = try scenes.declarations(loc.source, a);
+        const decls = try scenes.declarationsAt(loc.source, a);
         var items: std.ArrayListUnmanaged(lish_lsp.completion.Item) = .empty;
         for (decls) |d| try items.append(a, .{ .label = d.name, .kind = .variable, .detail = "scene", .documentation = "", .snippet = d.name });
 
@@ -232,13 +223,13 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const dc = (try server.docCursor(params, a)) orelse return server.sendNull(id);
-        const refs = try scenes.references(dc.source, a);
-        const ref = refContaining(refs, dc.cursor) orelse return server.sendNull(id);
-        const decls = try scenes.declarations(dc.source, a);
+        const located = (try core.documentCursor(&server.documents, params, a)) orelse return server.sendNull(id);
+        const refs = try scenes.referencesAt(located.source, a);
+        const ref = refContaining(refs, located.cursor) orelse return server.sendNull(id);
+        const decls = try scenes.declarationsAt(located.source, a);
         const decl = declNamed(decls, ref.name) orelse return server.sendNull(id);
 
-        try server.sendResult(id, locationOf(dc.uri, dc.table, decl.name_start, decl.name_end));
+        try server.sendResult(id, locationOf(located.uri, located.table, decl.name_start, decl.name_end));
     }
 
     /// Find-references: every `scene "x"` jump to the scene named at the cursor
@@ -249,19 +240,19 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const dc = (try server.docCursor(params, a)) orelse return server.sendResult(id, &[_]lsp.Location{});
-        const decls = try scenes.declarations(dc.source, a);
-        const refs = try scenes.references(dc.source, a);
-        const name = sceneNameAt(decls, refs, dc.cursor) orelse return server.sendResult(id, &[_]lsp.Location{});
+        const located = (try core.documentCursor(&server.documents, params, a)) orelse return server.sendResult(id, &[_]lsp.Location{});
+        const decls = try scenes.declarationsAt(located.source, a);
+        const refs = try scenes.referencesAt(located.source, a);
+        const name = sceneNameAt(decls, refs, located.cursor) orelse return server.sendResult(id, &[_]lsp.Location{});
 
         var locations: std.ArrayList(lsp.Location) = .empty;
         for (refs) |ref| {
             if (!std.mem.eql(u8, ref.name, name)) continue;
-            try locations.append(a, locationOf(dc.uri, dc.table, ref.start, ref.end));
+            try locations.append(a, locationOf(located.uri, located.table, ref.start, ref.end));
         }
         if (includeDeclaration(params)) for (decls) |d| {
             if (!std.mem.eql(u8, d.name, name)) continue;
-            try locations.append(a, locationOf(dc.uri, dc.table, d.name_start, d.name_end));
+            try locations.append(a, locationOf(located.uri, located.table, d.name_start, d.name_end));
         };
         try server.sendResult(id, locations.items);
     }
@@ -273,30 +264,26 @@ pub const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const dc = (try server.docCursor(params, a)) orelse return server.sendNull(id);
+        const located = (try core.documentCursor(&server.documents, params, a)) orelse return server.sendNull(id);
         const new_name = newNameOf(params) orelse return server.sendNull(id);
         if (try sceneNameProblem(a, new_name)) |problem| return server.sendError(id, .invalid_params, problem);
-        const decls = try scenes.declarations(dc.source, a);
-        const refs = try scenes.references(dc.source, a);
-        const name = sceneNameAt(decls, refs, dc.cursor) orelse return server.sendNull(id);
+        const decls = try scenes.declarationsAt(located.source, a);
+        const refs = try scenes.referencesAt(located.source, a);
+        const name = sceneNameAt(decls, refs, located.cursor) orelse return server.sendNull(id);
 
         const Span = struct { start: u32, end: u32 };
         var spans: std.ArrayListUnmanaged(Span) = .empty;
         for (decls) |d| if (std.mem.eql(u8, d.name, name)) try spans.append(a, .{ .start = d.name_start, .end = d.name_end });
         for (refs) |r| if (std.mem.eql(u8, r.name, name)) try spans.append(a, .{ .start = r.start, .end = r.end });
-        std.mem.sort(Span, spans.items, {}, struct {
-            fn lt(_: void, x: Span, y: Span) bool {
-                return x.start < y.start;
-            }
-        }.lt);
+        lish_lsp.sorting.sortByStart(Span, spans.items);
 
         const edits = try a.alloc(lsp.TextEdit, spans.items.len);
         for (spans.items, edits) |span, *edit| edit.* = .{
-            .range = .{ .start = dc.table.position(span.start), .end = dc.table.position(span.end) },
+            .range = .{ .start = located.table.position(span.start), .end = located.table.position(span.end) },
             .newText = new_name,
         };
         var changes: std.json.ArrayHashMap([]const lsp.TextEdit) = .{};
-        try changes.map.put(a, dc.uri, edits);
+        try changes.map.put(a, located.uri, edits);
         try server.sendResult(id, lsp.WorkspaceEdit{ .changes = changes });
     }
 
@@ -311,7 +298,7 @@ pub const Server = struct {
         const uri = core.stringField(td, "uri") orelse return server.sendResult(id, &[_]lsp.DocumentSymbol{});
         const doc = server.documents.get(uri) orelse return server.sendResult(id, &[_]lsp.DocumentSymbol{});
         const table = try LineTable.build(doc.text, a);
-        const decls = try scenes.declarations(doc.text, a);
+        const decls = try scenes.declarationsAt(doc.text, a);
 
         const symbols = try a.alloc(lsp.DocumentSymbol, decls.len);
         for (decls, symbols, 0..) |d, *symbol, i| {
@@ -365,23 +352,15 @@ pub const Server = struct {
     }
 
     fn handleDidOpen(server: *Server, params: ?std.json.Value) !void {
-        const td = textDocumentOf(params) orelse return;
-        const uri = core.stringField(td, "uri") orelse return;
-        const text = core.stringField(td, "text") orelse return;
-        try server.documents.open(uri, text, core.versionField(td));
-        try server.publishDiagnostics(uri);
+        const opened = core.openedDocument(params) orelse return;
+        try server.documents.open(opened.uri, opened.text, opened.version);
+        try server.publishDiagnostics(opened.uri);
     }
 
     fn handleDidChange(server: *Server, params: ?std.json.Value) !void {
-        const object = core.asObject(params) orelse return;
-        const text_document = core.objectField(object, "textDocument") orelse return;
-        const uri = core.stringField(text_document, "uri") orelse return;
-        const changes = core.arrayField(object, "contentChanges") orelse return;
-        if (changes.len == 0) return;
-        // Full sync (kind 1): take the last change's `text`.
-        const text = core.stringField(core.asObject(changes[changes.len - 1]) orelse return, "text") orelse return;
-        try server.documents.replace(uri, text, core.versionField(text_document));
-        try server.publishDiagnostics(uri);
+        const changed = core.changedDocument(params) orelse return;
+        try server.documents.replace(changed.uri, changed.text, changed.version);
+        try server.publishDiagnostics(changed.uri);
     }
 
     fn handleDidClose(server: *Server, params: ?std.json.Value) void {
@@ -426,10 +405,6 @@ pub const Server = struct {
         return core.sendError(server.writer, server.allocator, id, code, message);
     }
 };
-
-fn textDocumentOf(params: ?std.json.Value) ?std.json.ObjectMap {
-    return core.objectField(core.asObject(params) orelse return null, "textDocument");
-}
 
 fn refContaining(refs: []const scenes.Reference, cursor: u32) ?scenes.Reference {
     for (refs) |ref| if (cursor >= ref.start and cursor <= ref.end) return ref;
@@ -476,24 +451,9 @@ fn includeDeclaration(params: ?std.json.Value) bool {
     return core.boolField(context, "includeDeclaration") orelse true;
 }
 
-/// The first message in `out`, read back with the real framing reader.
-fn firstMessage(arena: std.mem.Allocator, out: []const u8) !std.json.Value {
-    var reader = std.Io.Reader.fixed(out);
-    const body = try lish_lsp.protocol.readMessage(&reader, arena);
-    return std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
-}
-
-fn resultOf(arena: std.mem.Allocator, out: []const u8) !std.json.Value {
-    return (try firstMessage(arena, out)).object.get("result") orelse error.TestExpectedField;
-}
-
-fn expectJson(expected: []const u8, value: ?std.json.Value) !void {
-    const present = value orelse return error.TestExpectedField;
-    var buffer: [2048]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    try std.json.Stringify.value(present, .{}, &writer);
-    try std.testing.expectEqualStrings(expected, writer.buffered());
-}
+const firstMessage = test_support.firstMessage;
+const resultOf = test_support.resultOf;
+const expectJson = test_support.expectJson;
 
 test "initialize transitions state and advertises folio capabilities" {
     var out_buf: [4096]u8 = undefined;

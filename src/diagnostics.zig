@@ -22,22 +22,34 @@ pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_o
     var out: std.ArrayList(Diagnostic) = .empty;
     errdefer out.deinit(allocator);
 
-    try collectCompileErrors(source, &out, allocator);
+    const lexed = try blocks.lexOnce(source, allocator);
+    defer allocator.free(lexed.tokens);
 
-    if (warn_unknown_ops) {
-        const blks = try blocks.collect(source, allocator);
-        defer allocator.free(blks);
-        for (blks) |block| try collectUnknownOps(try lish.parser.parse(allocator, block.text), block, registry, &out, allocator);
+    if (lexed.problem) |problem| {
+        try out.append(allocator, .{
+            .start_byte = @intCast(problem.offset),
+            .end_byte = @intCast(problem.offset + 1),
+            .severity = .err,
+            .message = try allocator.dupe(u8, folio.lexer.lexErrorMessage(problem.err)),
+        });
+    } else {
+        try collectCompileErrors(source, lexed.tokens, &out, allocator);
+
+        if (warn_unknown_ops) {
+            const blks = try blocks.collect(source, lexed.tokens, allocator);
+            defer allocator.free(blks);
+            for (blks) |block| try collectUnknownOps(try lish.parser.parse(allocator, block.text), block, registry, &out, allocator);
+        }
     }
 
-    try collectUnknownScenes(source, &out, allocator);
+    try collectUnknownScenes(source, lexed.tokens, &out, allocator);
 
     return out.toOwnedSlice(allocator);
 }
 
-fn collectCompileErrors(source: []const u8, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
+fn collectCompileErrors(source: []const u8, tokens: []const folio.token.Token, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
     // Builds the whole programme just to read its errors; lish has no check-only validation yet (roadmap).
-    var result = try folio.compileSource(source, allocator);
+    var result = try folio.compileLexed(source, tokens, allocator);
     switch (result) {
         .ok => |*programme| programme.deinit(),
         .err => |*errors| {
@@ -59,10 +71,10 @@ fn diagnosticOf(source: []const u8, problem: folio.programme.CompileError, alloc
 }
 
 /// Warn on a `scene "x"` jump where no `::x` declaration exists in the document.
-fn collectUnknownScenes(source: []const u8, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
-    const decls = try scenes.declarations(source, allocator);
+fn collectUnknownScenes(source: []const u8, tokens: []const folio.token.Token, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
+    const decls = try scenes.declarations(source, tokens, allocator);
     defer allocator.free(decls);
-    const refs = try scenes.references(source, allocator);
+    const refs = try scenes.references(source, tokens, allocator);
     defer allocator.free(refs);
 
     for (refs) |ref| {
@@ -207,4 +219,38 @@ test "diagnostics never lose a block's error: they report it or fail with OutOfM
         try testing.expectEqual(@as(usize, 1), found.len);
         if (!fail_once.failed) break;
     }
+}
+
+test "one lex still feeds every diagnostics producer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source =
+        "::main\n" ++
+        "%{ scene \"gone\" }\n" ++
+        "{ nay-such-op 1 }\n" ++
+        "#\"a\\q\"\n";
+
+    const diags = try collectStd(source, true, arena.allocator());
+    const expected = [_]struct { message: []const u8, marks: []const u8, severity: lish_lsp.diagnostics.Severity }{
+        .{ .message = "unknown escape sequence: \\q", .marks = "\\q", .severity = .err },
+        .{ .message = "unknown operation: scene", .marks = "scene", .severity = .warning },
+        .{ .message = "unknown operation: nay-such-op", .marks = "nay-such-op", .severity = .warning },
+        .{ .message = "unknown scene: gone", .marks = "gone", .severity = .warning },
+    };
+    try testing.expectEqual(expected.len, diags.len);
+    for (expected, diags) |want, diag| {
+        try testing.expectEqualStrings(want.message, diag.message);
+        try testing.expectEqualStrings(want.marks, source[diag.start_byte..diag.end_byte]);
+        try testing.expectEqual(want.severity, diag.severity);
+    }
+}
+
+test "a lex error is the only diagnostic even when the scene rules also fail" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source = "{ say 1";
+    const diags = try collectStd(source, true, arena.allocator());
+    try testing.expectEqual(@as(usize, 1), diags.len);
+    try testing.expectEqualStrings("this block is never closed", diags[0].message);
+    try testing.expectEqualStrings("{", source[diags[0].start_byte..diags[0].end_byte]);
 }

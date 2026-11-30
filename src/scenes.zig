@@ -20,10 +20,7 @@ pub const Reference = struct { name: []const u8, start: u32, end: u32 };
 const SCENE_OP = "scene";
 
 /// Every `::name` in the document, with the byte span of the name.
-pub fn declarations(source: []const u8, allocator: Allocator) Allocator.Error![]Declaration {
-    const tokens = try blocks.tokensOrNone(source, allocator);
-    defer allocator.free(tokens);
-
+pub fn declarations(source: []const u8, tokens: []const folio.token.Token, allocator: Allocator) Allocator.Error![]Declaration {
     var out: std.ArrayListUnmanaged(Declaration) = .empty;
     errdefer out.deinit(allocator);
     for (tokens) |t| {
@@ -37,17 +34,29 @@ pub fn declarations(source: []const u8, allocator: Allocator) Allocator.Error![]
 /// Every `scene "..."` jump in a `{...}` block, with the string literal's span
 /// (folio-absolute). Non-literal arguments (a computed name) are not resolvable
 /// statically and are skipped.
-pub fn references(source: []const u8, allocator: Allocator) Allocator.Error![]Reference {
+pub fn references(source: []const u8, tokens: []const folio.token.Token, allocator: Allocator) Allocator.Error![]Reference {
     var out: std.ArrayListUnmanaged(Reference) = .empty;
     errdefer out.deinit(allocator);
 
-    const blks = try blocks.collect(source, allocator);
+    const blks = try blocks.collect(source, tokens, allocator);
     defer allocator.free(blks);
     for (blks) |block| {
         const root = try lish.parser.parse(allocator, block.text);
         try walk(root, block.start, &out, allocator);
     }
     return out.toOwnedSlice(allocator);
+}
+
+pub fn declarationsAt(source: []const u8, allocator: Allocator) Allocator.Error![]Declaration {
+    const tokens = try blocks.tokensAt(source, allocator);
+    defer allocator.free(tokens);
+    return declarations(source, tokens, allocator);
+}
+
+pub fn referencesAt(source: []const u8, allocator: Allocator) Allocator.Error![]Reference {
+    const tokens = try blocks.tokensAt(source, allocator);
+    defer allocator.free(tokens);
+    return references(source, tokens, allocator);
 }
 
 fn walk(node: *const AstNode, block_start: u32, out: *std.ArrayListUnmanaged(Reference), allocator: Allocator) Allocator.Error!void {
@@ -158,7 +167,7 @@ test "declarations enumerates scene names with spans" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source = "::intro\nHi.\n::shop\nWelcome.\n";
-    const decls = try declarations(source, arena.allocator());
+    const decls = try declarationsAt(source, arena.allocator());
     try testing.expectEqual(@as(usize, 2), decls.len);
     try testing.expectEqualStrings("intro", decls[0].name);
     try testing.expectEqualStrings("shop", decls[1].name);
@@ -171,7 +180,7 @@ test "references finds scene jumps with folio-absolute spans" {
     const a = arena.allocator();
     const source = "::main\nGo %{ scene \"shop\" } now.\n";
     const table = try LineTable.build(source, a);
-    const refs = try references(source, a);
+    const refs = try referencesAt(source, a);
     try testing.expectEqual(@as(usize, 1), refs.len);
     try testing.expectEqualStrings("shop", refs[0].name);
     // The span is the string content, offset to line 1 (inside the block).
@@ -184,7 +193,7 @@ test "references span the text between the quotes, even with an escaped quote in
     defer arena.deinit();
     const a = arena.allocator();
     const source = "::main\nGo %{ scene \"say \\\"hi\\\"\" } now.\n";
-    const refs = try references(source, a);
+    const refs = try referencesAt(source, a);
     try testing.expectEqual(@as(usize, 1), refs.len);
     try testing.expectEqualStrings("say \"hi\"", refs[0].name);
     try testing.expectEqualStrings("say \\\"hi\\\"", source[refs[0].start..refs[0].end]);
@@ -193,7 +202,7 @@ test "references span the text between the quotes, even with an escaped quote in
 test "an unquoted scene argument is not a jump" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const refs = try references("::main\n{ scene shop }\n::shop\n", arena.allocator());
+    const refs = try referencesAt("::main\n{ scene shop }\n::shop\n", arena.allocator());
     try testing.expectEqual(@as(usize, 0), refs.len);
 }
 
@@ -214,7 +223,7 @@ test "references never drop a jump: they find it or fail with OutOfMemory" {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var fail_once = lish.fail_once.FailOnceAllocator.init(arena.allocator(), fail_index);
-        const found = references(source, fail_once.allocator()) catch |err| {
+        const found = referencesAt(source, fail_once.allocator()) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
