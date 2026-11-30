@@ -19,21 +19,19 @@ pub const TOKEN_TYPES = lish_lsp.semantic_tokens.TOKEN_TYPES;
 pub const TOKEN_MODIFIERS = [_][]const u8{ "instant", "typewriter", "deferred" };
 
 fn typeIndex(comptime name: []const u8) u32 {
-    return comptime blk: {
-        for (TOKEN_TYPES, 0..) |entry, i| {
-            if (std.mem.eql(u8, entry, name)) break :blk @as(u32, @intCast(i));
-        }
-        @compileError("token type not in legend: " ++ name);
-    };
+    return comptime (indexIn(&TOKEN_TYPES, name) orelse @compileError("token type not in legend: " ++ name));
 }
 
 fn modBit(comptime name: []const u8) u32 {
-    return comptime blk: {
-        for (TOKEN_MODIFIERS, 0..) |m, i| {
-            if (std.mem.eql(u8, m, name)) break :blk @as(u32, 1) << @intCast(i);
-        }
-        @compileError("modifier not in legend: " ++ name);
-    };
+    const bit = comptime (indexIn(&TOKEN_MODIFIERS, name) orelse @compileError("modifier not in legend: " ++ name));
+    return @as(u32, 1) << @intCast(bit);
+}
+
+fn indexIn(comptime names: []const []const u8, comptime name: []const u8) ?u32 {
+    for (names, 0..) |entry, i| {
+        if (std.mem.eql(u8, entry, name)) return @intCast(i);
+    }
+    return null;
 }
 
 const TYPE_STRING = typeIndex("string");
@@ -162,6 +160,12 @@ test "sigil strings span the whole literal and carry their render mode" {
     // `@"hi"` typewriter: same span, typewriter modifier.
     const typewriter = try encodeStd("::s\n@\"hi\"\n", a);
     try testing.expectEqualSlices(u32, &.{ 1, 0, 5, TYPE_STRING, modBit("typewriter") }, typewriter[10..15]);
+}
+
+test "modifier bits follow the legend's order" {
+    try testing.expectEqual(@as(u32, 1), modBit("instant"));
+    try testing.expectEqual(@as(u32, 2), modBit("typewriter"));
+    try testing.expectEqual(@as(u32, 4), modBit("deferred"));
 }
 
 test "lish block tokens are offset into the outer folio document" {
