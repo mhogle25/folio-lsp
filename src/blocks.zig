@@ -21,17 +21,15 @@ pub const Block = struct {
     text: []const u8,
 };
 
-fn isBlock(t: TokenType) bool {
-    return switch (t) {
+fn isBlock(token: TokenType) bool {
+    return switch (token) {
         .lish_inline, .lish_defer, .instant_lish, .char_lish => true,
         else => false,
     };
 }
 
-/// Bytes from the token start to its `{`: 0 for a bare `{` (lish_inline), 1 for
-/// a sigil-prefixed `#{` / `%{` / `@{`.
-fn braceOffset(t: TokenType) u32 {
-    return switch (t) {
+fn braceOffset(token: TokenType) u32 {
+    return switch (token) {
         .lish_inline => 0,
         else => 1,
     };
@@ -66,14 +64,14 @@ pub fn tokensAt(source: []const u8, allocator: std.mem.Allocator) Allocator.Erro
     return (try lexOnce(source, allocator)).tokens;
 }
 
-/// Enumerate the blocks in `source`; the caller owns the returned slice and each `text` aliases `source`.
+/// The caller owns the returned slice; each block's `text` aliases `source`.
 pub fn collect(source: []const u8, tokens: []const Token, allocator: std.mem.Allocator) ![]Block {
     var blocks: std.ArrayListUnmanaged(Block) = .empty;
     errdefer blocks.deinit(allocator);
 
-    for (tokens) |t| {
-        if (!isBlock(t.token_type)) continue;
-        const brace: u32 = @intCast(t.start + braceOffset(t.token_type));
+    for (tokens) |token| {
+        if (!isBlock(token.token_type)) continue;
+        const brace: u32 = @intCast(token.start + braceOffset(token.token_type));
         if (brace >= source.len or source[brace] != tok.BLOCK_OPEN) continue;
         const content_start = brace + 1;
         const boundary = lish.findExpressionBoundary(source[content_start..], tok.BLOCK_OPEN, tok.BLOCK_CLOSE) orelse continue;
@@ -88,9 +86,7 @@ pub fn collect(source: []const u8, tokens: []const Token, allocator: std.mem.All
     return blocks.toOwnedSlice(allocator);
 }
 
-/// The block whose lish content contains `cursor`, if any. The bounds are
-/// inclusive of both ends, so completion fires right after the opening `{` and
-/// right before the closing `}`.
+/// The block whose content holds `cursor`, counting both ends, so completion fires right after `{` and right before `}`.
 pub fn containing(blocks: []const Block, cursor: u32) ?Block {
     for (blocks) |block| {
         if (cursor >= block.start and cursor <= block.end) return block;
@@ -109,7 +105,7 @@ fn collected(source: []const u8, allocator: Allocator) ![]Block {
 test "collect finds each block's lish content with byte-precise ranges" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const memory = arena.allocator();
 
     const source =
         "::main\n" ++
@@ -118,14 +114,14 @@ test "collect finds each block's lish content with byte-precise ranges" {
         "%{ scene market }\n" ++
         ";;\n";
 
-    const blocks = try collected(source, a);
+    const blocks = try collected(source, memory);
 
     try testing.expectEqual(@as(usize, 3), blocks.len);
     try testing.expectEqualStrings(" delay medium ", blocks[0].text);
     try testing.expectEqualStrings(" concat \"a\" \"b\" ", blocks[1].text);
     try testing.expectEqualStrings(" scene market ", blocks[2].text);
     // Ranges are exact: source[start..end] == text.
-    for (blocks) |b| try testing.expectEqualStrings(b.text, source[b.start..b.end]);
+    for (blocks) |block| try testing.expectEqualStrings(block.text, source[block.start..block.end]);
 }
 
 test "a block after a sigil string or non-ASCII dialogue is still found" {

@@ -11,7 +11,6 @@ const Allocator = std.mem.Allocator;
 const LineTable = lish_lsp.diagnostics.LineTable;
 const Token = lish_lsp.semantic_tokens.Token;
 const LishRegistry = lish_lsp.lish_registry.LishRegistry;
-const TokenType = folio.token.TokenType;
 const SemanticType = lish_lsp.semantic_tokens.TokenType;
 
 /// folio's render modes (`#` instant, `@` typewriter, `%` deferred), in legend order.
@@ -35,23 +34,23 @@ fn structureTokens(source: []const u8, tokens: []const folio.token.Token, alloca
     var out: std.ArrayList(Token) = .empty;
     errdefer out.deinit(allocator);
 
-    for (tokens) |t| {
-        const start: u32 = @intCast(t.start);
-        switch (t.token_type) {
+    for (tokens) |token| {
+        const start: u32 = @intCast(token.start);
+        switch (token.token_type) {
             .scene_decl => {
                 // `::` sigil, then the trimmed scene name (a source sub-slice).
                 try out.append(allocator, .{ .start = start, .end = start + 2, .token_type = .keyword });
-                const name_start: u32 = @intCast(folio.lexer.offsetOf(source, t.value));
-                try out.append(allocator, .{ .start = name_start, .end = name_start + @as(u32, @intCast(t.value.len)), .token_type = .function });
+                const name_start: u32 = @intCast(folio.lexer.offsetOf(source, token.value));
+                try out.append(allocator, .{ .start = name_start, .end = name_start + @as(u32, @intCast(token.value.len)), .token_type = .function });
             },
             .beat_break => {
                 try out.append(allocator, .{ .start = start, .end = start + 2, .token_type = .keyword });
             },
             .instant_string, .char_string => {
                 // Whole literal: sigil + open quote + body + close quote.
-                const body_start: u32 = @intCast(folio.lexer.offsetOf(source, t.value));
-                const literal_end = body_start + @as(u32, @intCast(t.value.len)) + 1;
-                const mode: TokenModifier = if (t.token_type == .instant_string) .instant else .typewriter;
+                const body_start: u32 = @intCast(folio.lexer.offsetOf(source, token.value));
+                const literal_end = body_start + @as(u32, @intCast(token.value.len)) + 1;
+                const mode: TokenModifier = if (token.token_type == .instant_string) .instant else .typewriter;
                 try out.append(allocator, .{ .start = start, .end = literal_end, .token_type = .string, .modifiers = mode.bit() });
             },
             else => {},
@@ -61,10 +60,7 @@ fn structureTokens(source: []const u8, tokens: []const folio.token.Token, alloca
     return out.toOwnedSlice(allocator);
 }
 
-/// Collect every semantic token in the folio document as absolute byte spans,
-/// sorted by start: folio's structure tokens merged with the lish tokens from
-/// each `{...}` block (offset into the outer document). `registry` classifies
-/// the lish operators inside blocks.
+/// Every token as absolute byte spans, sorted by start: folio's structure plus the lish inside each block.
 pub fn collect(source: []const u8, tokens: []const folio.token.Token, registry: *const LishRegistry, allocator: Allocator) Allocator.Error![]Token {
     var out: std.ArrayList(Token) = .empty;
     errdefer out.deinit(allocator);
@@ -73,16 +69,16 @@ pub fn collect(source: []const u8, tokens: []const folio.token.Token, registry: 
     defer allocator.free(structure);
     try out.appendSlice(allocator, structure);
 
-    const blks = try blocks_mod.collect(source, tokens, allocator);
-    defer allocator.free(blks);
-    for (blks) |block| {
+    const document_blocks = try blocks_mod.collect(source, tokens, allocator);
+    defer allocator.free(document_blocks);
+    for (document_blocks) |block| {
         const lish_tokens = try lish_lsp.semantic_tokens.collect(block.text, registry, null, .expression, allocator);
         defer allocator.free(lish_tokens);
-        for (lish_tokens) |lt| {
+        for (lish_tokens) |lish_token| {
             try out.append(allocator, .{
-                .start = lt.start + block.start,
-                .end = lt.end + block.start,
-                .token_type = lt.token_type,
+                .start = lish_token.start + block.start,
+                .end = lish_token.end + block.start,
+                .token_type = lish_token.token_type,
             });
         }
     }
@@ -91,7 +87,6 @@ pub fn collect(source: []const u8, tokens: []const folio.token.Token, registry: 
     return out.toOwnedSlice(allocator);
 }
 
-/// Return LSP's delta-encoded semantic-token stream for `source`.
 pub fn encode(source: []const u8, registry: *const LishRegistry, allocator: Allocator) Allocator.Error![]u32 {
     const lexed = try blocks_mod.lexOnce(source, allocator);
     defer allocator.free(lexed.tokens);
@@ -112,9 +107,9 @@ fn encodeStd(source: []const u8, allocator: Allocator) ![]u32 {
 test "scene declaration emits keyword sigil then function name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const memory = arena.allocator();
 
-    const tokens = try encodeStd("::main\n", a);
+    const tokens = try encodeStd("::main\n", memory);
     // `::` at line 0 char 0, length 2: keyword.
     try testing.expectEqualSlices(u32, &.{ 0, 0, 2, SemanticType.keyword.code(), 0 }, tokens[0..5]);
     // `main` at char 2 (delta 2), length 4: function.
@@ -124,9 +119,9 @@ test "scene declaration emits keyword sigil then function name" {
 test "beat break emits a keyword span" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const memory = arena.allocator();
 
-    const tokens = try encodeStd("::s\n;;\n", a);
+    const tokens = try encodeStd("::s\n;;\n", memory);
     // Tokens: `::`(kw), `s`(fn), `;;`(kw). The beat is the third, on line 1.
     try testing.expectEqualSlices(u32, &.{ 1, 0, 2, SemanticType.keyword.code(), 0 }, tokens[10..15]);
 }
@@ -134,14 +129,14 @@ test "beat break emits a keyword span" {
 test "sigil strings span the whole literal and carry their render mode" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const memory = arena.allocator();
 
     // `#"hi"` instant: line 1, char 0, length 5, string + instant modifier.
-    const instant = try encodeStd("::s\n#\"hi\"\n", a);
+    const instant = try encodeStd("::s\n#\"hi\"\n", memory);
     try testing.expectEqualSlices(u32, &.{ 1, 0, 5, SemanticType.string.code(), TokenModifier.instant.bit() }, instant[10..15]);
 
     // `@"hi"` typewriter: same span, typewriter modifier.
-    const typewriter = try encodeStd("::s\n@\"hi\"\n", a);
+    const typewriter = try encodeStd("::s\n@\"hi\"\n", memory);
     try testing.expectEqualSlices(u32, &.{ 1, 0, 5, SemanticType.string.code(), TokenModifier.typewriter.bit() }, typewriter[10..15]);
 }
 
@@ -154,17 +149,17 @@ test "modifier bits follow the legend's order" {
 test "collect returns structure and block tokens in source order" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    var registry = try LishRegistry.init(a);
+    const memory = arena.allocator();
+    var registry = try LishRegistry.init(memory);
     defer registry.deinit();
 
     // The block precedes the scene line: structure tokens are appended first,
     // so they must be merged back into source order before delta encoding.
     const source = "{ + 1 2 }\n::main\n";
-    const lexed = try blocks_mod.lexOnce(source, a);
-    defer a.free(lexed.tokens);
-    const tokens = try collect(source, lexed.tokens, &registry, a);
-    defer a.free(tokens);
+    const lexed = try blocks_mod.lexOnce(source, memory);
+    defer memory.free(lexed.tokens);
+    const tokens = try collect(source, lexed.tokens, &registry, memory);
+    defer memory.free(tokens);
     try testing.expect(tokens.len > 2);
     for (tokens[1..], 1..) |token, i| try testing.expect(tokens[i - 1].start <= token.start);
 }
@@ -172,11 +167,11 @@ test "collect returns structure and block tokens in source order" {
 test "lish block tokens are offset into the outer folio document" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const memory = arena.allocator();
 
     // `{ + 1 2 }` sits after the scene line; the lish inside is delegated, so a
     // builtin `+` (function) and two numbers must appear among the tokens.
-    const tokens = try encodeStd("::s\n{ + 1 2 }\n", a);
+    const tokens = try encodeStd("::s\n{ + 1 2 }\n", memory);
     var functions: usize = 0;
     var numbers: usize = 0;
     var i: usize = 0;

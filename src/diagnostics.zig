@@ -15,9 +15,7 @@ const Diagnostic = lish_lsp.diagnostics.Diagnostic;
 const LineTable = lish_lsp.diagnostics.LineTable;
 const LishRegistry = lish_lsp.lish_registry.LishRegistry;
 
-/// Collect every diagnostic for the folio document, as folio-absolute byte
-/// spans. `warn_unknown_ops` should be set only when a host vocabulary is
-/// loaded, so an unconfigured project doesn't flag its (real) host ops.
+/// `warn_unknown_ops` only when a host vocabulary is loaded, so an unconfigured project doesn't flag its real host ops.
 pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_ops: bool, allocator: Allocator) Allocator.Error![]Diagnostic {
     var out: std.ArrayList(Diagnostic) = .empty;
     errdefer out.deinit(allocator);
@@ -36,9 +34,9 @@ pub fn collect(source: []const u8, registry: *const LishRegistry, warn_unknown_o
         try collectCompileErrors(source, lexed.tokens, &out, allocator);
 
         if (warn_unknown_ops) {
-            const blks = try blocks.collect(source, lexed.tokens, allocator);
-            defer allocator.free(blks);
-            for (blks) |block| try collectUnknownOps(try lish.parser.parse(allocator, block.text), block, registry, &out, allocator);
+            const document_blocks = try blocks.collect(source, lexed.tokens, allocator);
+            defer allocator.free(document_blocks);
+            for (document_blocks) |block| try collectUnknownOps(try lish.parser.parse(allocator, block.text), block, registry, &out, allocator);
         }
     }
 
@@ -70,7 +68,6 @@ fn diagnosticOf(source: []const u8, problem: folio.programme.CompileError, alloc
     };
 }
 
-/// Warn on a `scene "x"` jump where no `::x` declaration exists in the document.
 fn collectUnknownScenes(source: []const u8, tokens: []const folio.token.Token, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
     const decls = try scenes.declarations(source, tokens, allocator);
     defer allocator.free(decls);
@@ -89,13 +86,12 @@ fn collectUnknownScenes(source: []const u8, tokens: []const folio.token.Token, o
 }
 
 fn hasDeclaration(decls: []const scenes.Declaration, name: []const u8) bool {
-    for (decls) |d| if (std.mem.eql(u8, d.name, name)) return true;
+    for (decls) |declaration| if (std.mem.eql(u8, declaration.name, name)) return true;
     return false;
 }
 
-/// Flag each head-position operator the registry doesn't know (a typo, or a host
-/// op the loaded vocabulary is missing). Argument identifiers are not checked.
 fn collectUnknownOps(root: *const lish.ast.AstNode, block: blocks.Block, registry: *const LishRegistry, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
+    // Only head-position names are checked; argument identifiers aren't.
     const spans = try lish_lsp.ast_walk.collect(root, allocator);
     defer allocator.free(spans);
     for (spans) |span| {
@@ -112,16 +108,16 @@ fn collectUnknownOps(root: *const lish.ast.AstNode, block: blocks.Block, registr
 }
 
 fn lineEndFrom(source: []const u8, from: u32) u32 {
-    const nl = std.mem.indexOfScalar(u8, source[from..], folio.token.NEWLINE) orelse return @intCast(source.len);
-    return from + @as(u32, @intCast(nl));
+    const newline = std.mem.indexOfScalar(u8, source[from..], folio.token.NEWLINE) orelse return @intCast(source.len);
+    return from + @as(u32, @intCast(newline));
 }
 
 const testing = std.testing;
 
-fn collectStd(source: []const u8, warn_unknown: bool, a: Allocator) ![]Diagnostic {
-    var registry = try LishRegistry.init(a);
+fn collectStd(source: []const u8, warn_unknown: bool, memory: Allocator) ![]Diagnostic {
+    var registry = try LishRegistry.init(memory);
     defer registry.deinit();
-    return collect(source, &registry, warn_unknown, a);
+    return collect(source, &registry, warn_unknown, memory);
 }
 
 test "clean folio document yields no diagnostics" {
@@ -146,10 +142,10 @@ test "lish parse error inside a block is offset into the folio document" {
 test "unknown op warns only when host ops are loaded" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    const src = "::main\n{ nay-such-op 1 }\n";
-    try testing.expectEqual(@as(usize, 0), (try collectStd(src, false, a)).len);
-    const warned = try collectStd(src, true, a);
+    const memory = arena.allocator();
+    const source = "::main\n{ nay-such-op 1 }\n";
+    try testing.expectEqual(@as(usize, 0), (try collectStd(source, false, memory)).len);
+    const warned = try collectStd(source, true, memory);
     try testing.expect(warned.len >= 1);
     try testing.expectEqual(lish_lsp.diagnostics.Severity.warning, warned[0].severity);
 }
@@ -157,30 +153,30 @@ test "unknown op warns only when host ops are loaded" {
 test "jump to an undeclared scene warns; a declared one does not" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const memory = arena.allocator();
     // `gone` is never declared; `shop` is.
-    const src = "::main\n%{ scene \"gone\" }\n::shop\nHi.\n";
-    const diags = try collectStd(src, false, a);
+    const source = "::main\n%{ scene \"gone\" }\n::shop\nHi.\n";
+    const diags = try collectStd(source, false, memory);
     try testing.expectEqual(@as(usize, 1), diags.len);
     try testing.expectEqual(lish_lsp.diagnostics.Severity.warning, diags[0].severity);
 
-    const ok = try collectStd("::main\n%{ scene \"shop\" }\n::shop\nHi.\n", false, a);
+    const ok = try collectStd("::main\n%{ scene \"shop\" }\n::shop\nHi.\n", false, memory);
     try testing.expectEqual(@as(usize, 0), ok.len);
 }
 
 test "unclosed brace yields a folio error at the offending brace" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    const src = "::main\nWait { delay\n";
-    const diags = try collectStd(src, false, a);
+    const memory = arena.allocator();
+    const source = "::main\nWait { delay\n";
+    const diags = try collectStd(source, false, memory);
     try testing.expectEqual(@as(usize, 1), diags.len);
     try testing.expectEqual(lish_lsp.diagnostics.Severity.err, diags[0].severity);
     // The error points at the `{` on line 1, not the document origin.
-    const table = try LineTable.build(src, a);
-    const pos = table.position(diags[0].start_byte);
-    try testing.expectEqual(@as(u32, 1), pos.line);
-    try testing.expectEqual(folio.token.BLOCK_OPEN, src[diags[0].start_byte]);
+    const table = try LineTable.build(source, memory);
+    const position = table.position(diags[0].start_byte);
+    try testing.expectEqual(@as(u32, 1), position.line);
+    try testing.expectEqual(folio.token.BLOCK_OPEN, source[diags[0].start_byte]);
 }
 
 test "the editor shows folio's own mistakes in folio's words, a missing main on the first line" {
