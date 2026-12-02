@@ -17,8 +17,6 @@ pub const Declaration = struct { name: []const u8, name_start: u32, name_end: u3
 pub const Reference = struct { name: []const u8, start: u32, end: u32 };
 
 /// The folio op that jumps to a scene by name.
-const SCENE_OP = "scene";
-
 /// Every `::name` in the document, with the byte span of the name.
 pub fn declarations(source: []const u8, tokens: []const folio.token.Token, allocator: Allocator) Allocator.Error![]Declaration {
     var out: std.ArrayListUnmanaged(Declaration) = .empty;
@@ -84,7 +82,7 @@ const SceneArgument = struct {
 
 fn sceneArg(expr: lish.ast.AstExpression) ?SceneArgument {
     const op = lish_lsp.ast_walk.bareIdentifierName(expr.id) orelse return null;
-    if (!std.mem.eql(u8, op, SCENE_OP)) return null;
+    if (!std.mem.eql(u8, op, folio.ops.SCENE_ID)) return null;
     if (expr.args.len == 0) return null;
     const arg = expr.args[0];
     return .{ .node = arg, .name = quotedString(arg) orelse return null };
@@ -112,7 +110,7 @@ pub fn sceneCompletionStart(block_text: []const u8, cursor: u32) ?u32 {
     while (i > 0 and std.ascii.isWhitespace(block_text[i - 1])) i -= 1;
     const word_end = i;
     while (i > 0 and isWordChar(block_text[i - 1])) i -= 1;
-    if (!std.mem.eql(u8, block_text[i..word_end], SCENE_OP)) return null;
+    if (!std.mem.eql(u8, block_text[i..word_end], folio.ops.SCENE_ID)) return null;
     return open + 1;
 }
 

@@ -12,35 +12,23 @@ const LineTable = lish_lsp.diagnostics.LineTable;
 const Token = lish_lsp.semantic_tokens.Token;
 const LishRegistry = lish_lsp.lish_registry.LishRegistry;
 const TokenType = folio.token.TokenType;
+const SemanticType = lish_lsp.semantic_tokens.TokenType;
 
-// Types come from lish-lsp so lish-in-blocks colors identically; modifiers carry
-// folio's render modes (`#` instant, `@` typewriter, `%` deferred).
-pub const TOKEN_TYPES = lish_lsp.semantic_tokens.TOKEN_TYPES;
-pub const TOKEN_MODIFIERS = [_][]const u8{ "instant", "typewriter", "deferred" };
+/// folio's render modes (`#` instant, `@` typewriter, `%` deferred), in legend order.
+const TokenModifier = enum(u5) {
+    instant,
+    typewriter,
+    deferred,
 
-fn typeIndex(comptime name: []const u8) u32 {
-    return comptime (indexIn(&TOKEN_TYPES, name) orelse @compileError("token type not in legend: " ++ name));
-}
-
-fn modBit(comptime name: []const u8) u32 {
-    const bit = comptime (indexIn(&TOKEN_MODIFIERS, name) orelse @compileError("modifier not in legend: " ++ name));
-    return @as(u32, 1) << @intCast(bit);
-}
-
-fn indexIn(comptime names: []const []const u8, comptime name: []const u8) ?u32 {
-    for (names, 0..) |entry, i| {
-        if (std.mem.eql(u8, entry, name)) return @intCast(i);
+    fn bit(self: TokenModifier) u32 {
+        return @as(u32, 1) << @backingInt(self);
     }
-    return null;
-}
+};
 
-const TYPE_STRING = typeIndex("string");
-const TYPE_FUNCTION = typeIndex("function");
-const TYPE_KEYWORD = typeIndex("keyword");
+// Types come from lish-lsp so lish-in-blocks colors identically.
+pub const TOKEN_TYPES = lish_lsp.semantic_tokens.TOKEN_TYPES;
+pub const TOKEN_MODIFIERS = lish_lsp.semantic_tokens.legendOf(TokenModifier);
 
-/// Byte offset of `value` within `source`. folio's lexer returns token values as
-/// sub-slices of the source (scene names, string bodies), so pointer arithmetic
-/// recovers their exact byte position even though tokens carry only line/column.
 // Scene `::` and beat `;;` are keywords; the scene name is a function (a
 // navigable label); sigil strings are strings tagged with their render mode.
 fn structureTokens(source: []const u8, tokens: []const folio.token.Token, allocator: Allocator) Allocator.Error![]Token {
@@ -52,19 +40,19 @@ fn structureTokens(source: []const u8, tokens: []const folio.token.Token, alloca
         switch (t.token_type) {
             .scene_decl => {
                 // `::` sigil, then the trimmed scene name (a source sub-slice).
-                try out.append(allocator, .{ .start = start, .end = start + 2, .type_index = TYPE_KEYWORD });
+                try out.append(allocator, .{ .start = start, .end = start + 2, .token_type = .keyword });
                 const name_start: u32 = @intCast(folio.lexer.offsetOf(source, t.value));
-                try out.append(allocator, .{ .start = name_start, .end = name_start + @as(u32, @intCast(t.value.len)), .type_index = TYPE_FUNCTION });
+                try out.append(allocator, .{ .start = name_start, .end = name_start + @as(u32, @intCast(t.value.len)), .token_type = .function });
             },
             .beat_break => {
-                try out.append(allocator, .{ .start = start, .end = start + 2, .type_index = TYPE_KEYWORD });
+                try out.append(allocator, .{ .start = start, .end = start + 2, .token_type = .keyword });
             },
             .instant_string, .char_string => {
                 // Whole literal: sigil + open quote + body + close quote.
                 const body_start: u32 = @intCast(folio.lexer.offsetOf(source, t.value));
                 const literal_end = body_start + @as(u32, @intCast(t.value.len)) + 1;
-                const mode = if (t.token_type == .instant_string) modBit("instant") else modBit("typewriter");
-                try out.append(allocator, .{ .start = start, .end = literal_end, .type_index = TYPE_STRING, .modifiers = mode });
+                const mode: TokenModifier = if (t.token_type == .instant_string) .instant else .typewriter;
+                try out.append(allocator, .{ .start = start, .end = literal_end, .token_type = .string, .modifiers = mode.bit() });
             },
             else => {},
         }
@@ -94,7 +82,7 @@ pub fn collect(source: []const u8, tokens: []const folio.token.Token, registry: 
             try out.append(allocator, .{
                 .start = lt.start + block.start,
                 .end = lt.end + block.start,
-                .type_index = lt.type_index,
+                .token_type = lt.token_type,
             });
         }
     }
@@ -128,9 +116,9 @@ test "scene declaration emits keyword sigil then function name" {
 
     const tokens = try encodeStd("::main\n", a);
     // `::` at line 0 char 0, length 2: keyword.
-    try testing.expectEqualSlices(u32, &.{ 0, 0, 2, TYPE_KEYWORD, 0 }, tokens[0..5]);
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 2, SemanticType.keyword.code(), 0 }, tokens[0..5]);
     // `main` at char 2 (delta 2), length 4: function.
-    try testing.expectEqualSlices(u32, &.{ 0, 2, 4, TYPE_FUNCTION, 0 }, tokens[5..10]);
+    try testing.expectEqualSlices(u32, &.{ 0, 2, 4, SemanticType.function.code(), 0 }, tokens[5..10]);
 }
 
 test "beat break emits a keyword span" {
@@ -140,7 +128,7 @@ test "beat break emits a keyword span" {
 
     const tokens = try encodeStd("::s\n;;\n", a);
     // Tokens: `::`(kw), `s`(fn), `;;`(kw). The beat is the third, on line 1.
-    try testing.expectEqualSlices(u32, &.{ 1, 0, 2, TYPE_KEYWORD, 0 }, tokens[10..15]);
+    try testing.expectEqualSlices(u32, &.{ 1, 0, 2, SemanticType.keyword.code(), 0 }, tokens[10..15]);
 }
 
 test "sigil strings span the whole literal and carry their render mode" {
@@ -150,17 +138,17 @@ test "sigil strings span the whole literal and carry their render mode" {
 
     // `#"hi"` instant: line 1, char 0, length 5, string + instant modifier.
     const instant = try encodeStd("::s\n#\"hi\"\n", a);
-    try testing.expectEqualSlices(u32, &.{ 1, 0, 5, TYPE_STRING, modBit("instant") }, instant[10..15]);
+    try testing.expectEqualSlices(u32, &.{ 1, 0, 5, SemanticType.string.code(), TokenModifier.instant.bit() }, instant[10..15]);
 
     // `@"hi"` typewriter: same span, typewriter modifier.
     const typewriter = try encodeStd("::s\n@\"hi\"\n", a);
-    try testing.expectEqualSlices(u32, &.{ 1, 0, 5, TYPE_STRING, modBit("typewriter") }, typewriter[10..15]);
+    try testing.expectEqualSlices(u32, &.{ 1, 0, 5, SemanticType.string.code(), TokenModifier.typewriter.bit() }, typewriter[10..15]);
 }
 
 test "modifier bits follow the legend's order" {
-    try testing.expectEqual(@as(u32, 1), modBit("instant"));
-    try testing.expectEqual(@as(u32, 2), modBit("typewriter"));
-    try testing.expectEqual(@as(u32, 4), modBit("deferred"));
+    try testing.expectEqual(@as(u32, 1), TokenModifier.instant.bit());
+    try testing.expectEqual(@as(u32, 2), TokenModifier.typewriter.bit());
+    try testing.expectEqual(@as(u32, 4), TokenModifier.deferred.bit());
 }
 
 test "collect returns structure and block tokens in source order" {
@@ -193,8 +181,8 @@ test "lish block tokens are offset into the outer folio document" {
     var numbers: usize = 0;
     var i: usize = 0;
     while (i + 5 <= tokens.len) : (i += 5) {
-        if (tokens[i + 3] == TYPE_FUNCTION and tokens[i + 2] == 1) functions += 1;
-        if (tokens[i + 3] == typeIndex("number")) numbers += 1;
+        if (tokens[i + 3] == SemanticType.function.code() and tokens[i + 2] == 1) functions += 1;
+        if (tokens[i + 3] == SemanticType.number.code()) numbers += 1;
     }
     // The `+` (length 1) plus the scene name `s` are both functions; require >=2.
     try testing.expect(functions >= 2);
