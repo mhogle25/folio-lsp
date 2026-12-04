@@ -69,24 +69,24 @@ fn diagnosticOf(source: []const u8, problem: folio.programme.CompileError, alloc
 }
 
 fn collectUnknownScenes(source: []const u8, tokens: []const folio.token.Token, out: *std.ArrayList(Diagnostic), allocator: Allocator) Allocator.Error!void {
-    const decls = try scenes.declarations(source, tokens, allocator);
-    defer allocator.free(decls);
-    const refs = try scenes.references(source, tokens, allocator);
-    defer allocator.free(refs);
+    const declarations = try scenes.declarations(source, tokens, allocator);
+    defer allocator.free(declarations);
+    const references = try scenes.references(source, tokens, allocator);
+    defer allocator.free(references);
 
-    for (refs) |ref| {
-        if (hasDeclaration(decls, ref.name)) continue;
+    for (references) |reference| {
+        if (hasDeclaration(declarations, reference.name)) continue;
         try out.append(allocator, .{
-            .start_byte = ref.start,
-            .end_byte = ref.end,
+            .start_byte = reference.start,
+            .end_byte = reference.end,
             .severity = .warning,
-            .message = try std.fmt.allocPrint(allocator, "unknown scene: {s}", .{ref.name}),
+            .message = try std.fmt.allocPrint(allocator, "unknown scene: {s}", .{reference.name}),
         });
     }
 }
 
-fn hasDeclaration(decls: []const scenes.Declaration, name: []const u8) bool {
-    for (decls) |declaration| if (std.mem.eql(u8, declaration.name, name)) return true;
+fn hasDeclaration(declarations: []const scenes.Declaration, name: []const u8) bool {
+    for (declarations) |declaration| if (std.mem.eql(u8, declaration.name, name)) return true;
     return false;
 }
 
@@ -123,20 +123,20 @@ fn collectStd(source: []const u8, warn_unknown: bool, memory: Allocator) ![]Diag
 test "clean folio document yields no diagnostics" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const diags = try collectStd("::main\n{ concat \"a\" \"b\" }\n", false, arena.allocator());
-    try testing.expectEqual(@as(usize, 0), diags.len);
+    const diagnostics = try collectStd("::main\n{ concat \"a\" \"b\" }\n", false, arena.allocator());
+    try testing.expectEqual(@as(usize, 0), diagnostics.len);
 }
 
 test "lish parse error inside a block is offset into the folio document" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     // Unbalanced paren inside the block on line 1.
-    const diags = try collectStd("::main\n{ (concat \"a\" }\n", false, arena.allocator());
-    try testing.expect(diags.len >= 1);
-    try testing.expectEqual(lish_lsp.diagnostics.Severity.err, diags[0].severity);
+    const diagnostics = try collectStd("::main\n{ (concat \"a\" }\n", false, arena.allocator());
+    try testing.expect(diagnostics.len >= 1);
+    try testing.expectEqual(lish_lsp.diagnostics.Severity.err, diagnostics[0].severity);
     // The error sits on line 1, not line 0 (offset applied).
     const table = try LineTable.build("::main\n{ (concat \"a\" }\n", arena.allocator());
-    try testing.expectEqual(@as(u32, 1), table.position(diags[0].start_byte).line);
+    try testing.expectEqual(@as(u32, 1), table.position(diagnostics[0].start_byte).line);
 }
 
 test "unknown op warns only when host ops are loaded" {
@@ -156,9 +156,9 @@ test "jump to an undeclared scene warns; a declared one does not" {
     const memory = arena.allocator();
     // `gone` is never declared; `shop` is.
     const source = "::main\n%{ scene \"gone\" }\n::shop\nHi.\n";
-    const diags = try collectStd(source, false, memory);
-    try testing.expectEqual(@as(usize, 1), diags.len);
-    try testing.expectEqual(lish_lsp.diagnostics.Severity.warning, diags[0].severity);
+    const diagnostics = try collectStd(source, false, memory);
+    try testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try testing.expectEqual(lish_lsp.diagnostics.Severity.warning, diagnostics[0].severity);
 
     const ok = try collectStd("::main\n%{ scene \"shop\" }\n::shop\nHi.\n", false, memory);
     try testing.expectEqual(@as(usize, 0), ok.len);
@@ -169,21 +169,21 @@ test "unclosed brace yields a folio error at the offending brace" {
     defer arena.deinit();
     const memory = arena.allocator();
     const source = "::main\nWait { delay\n";
-    const diags = try collectStd(source, false, memory);
-    try testing.expectEqual(@as(usize, 1), diags.len);
-    try testing.expectEqual(lish_lsp.diagnostics.Severity.err, diags[0].severity);
+    const diagnostics = try collectStd(source, false, memory);
+    try testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try testing.expectEqual(lish_lsp.diagnostics.Severity.err, diagnostics[0].severity);
     // The error points at the `{` on line 1, not the document origin.
     const table = try LineTable.build(source, memory);
-    const position = table.position(diags[0].start_byte);
+    const position = table.position(diagnostics[0].start_byte);
     try testing.expectEqual(@as(u32, 1), position.line);
-    try testing.expectEqual(folio.token.BLOCK_OPEN, source[diags[0].start_byte]);
+    try testing.expectEqual(folio.token.BLOCK_OPEN, source[diagnostics[0].start_byte]);
 }
 
 test "the editor shows folio's own mistakes in folio's words, a missing main on the first line" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source = "Early.\n::shop\n#\"a\\q\"\n::shop\nB\n";
-    const diags = try collectStd(source, false, arena.allocator());
+    const diagnostics = try collectStd(source, false, arena.allocator());
 
     const expected = [_]struct { message: []const u8, marks: []const u8 }{
         .{ .message = "this comes before the first scene, so it is never shown", .marks = "Early." },
@@ -191,11 +191,11 @@ test "the editor shows folio's own mistakes in folio's words, a missing main on 
         .{ .message = "scene 'shop' is already defined at 2:1", .marks = "::shop" },
         .{ .message = "there is no '::main' scene, where the story starts", .marks = "Early." },
     };
-    try testing.expectEqual(expected.len, diags.len);
-    for (expected, diags) |want, diag| {
-        try testing.expectEqualStrings(want.message, diag.message);
-        try testing.expectEqualStrings(want.marks, source[diag.start_byte..diag.end_byte]);
-        try testing.expectEqual(lish_lsp.diagnostics.Severity.err, diag.severity);
+    try testing.expectEqual(expected.len, diagnostics.len);
+    for (expected, diagnostics) |want, diagnostic| {
+        try testing.expectEqualStrings(want.message, diagnostic.message);
+        try testing.expectEqualStrings(want.marks, source[diagnostic.start_byte..diagnostic.end_byte]);
+        try testing.expectEqual(lish_lsp.diagnostics.Severity.err, diagnostic.severity);
     }
 }
 
@@ -226,18 +226,18 @@ test "one lex still feeds every diagnostics producer" {
         "{ nay-such-op 1 }\n" ++
         "#\"a\\q\"\n";
 
-    const diags = try collectStd(source, true, arena.allocator());
+    const diagnostics = try collectStd(source, true, arena.allocator());
     const expected = [_]struct { message: []const u8, marks: []const u8, severity: lish_lsp.diagnostics.Severity }{
         .{ .message = "unknown escape sequence: \\q", .marks = "\\q", .severity = .err },
         .{ .message = "unknown operation: scene", .marks = "scene", .severity = .warning },
         .{ .message = "unknown operation: nay-such-op", .marks = "nay-such-op", .severity = .warning },
         .{ .message = "unknown scene: gone", .marks = "gone", .severity = .warning },
     };
-    try testing.expectEqual(expected.len, diags.len);
-    for (expected, diags) |want, diag| {
-        try testing.expectEqualStrings(want.message, diag.message);
-        try testing.expectEqualStrings(want.marks, source[diag.start_byte..diag.end_byte]);
-        try testing.expectEqual(want.severity, diag.severity);
+    try testing.expectEqual(expected.len, diagnostics.len);
+    for (expected, diagnostics) |want, diagnostic| {
+        try testing.expectEqualStrings(want.message, diagnostic.message);
+        try testing.expectEqualStrings(want.marks, source[diagnostic.start_byte..diagnostic.end_byte]);
+        try testing.expectEqual(want.severity, diagnostic.severity);
     }
 }
 
@@ -245,8 +245,8 @@ test "a lex error is the only diagnostic even when the scene rules also fail" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source = "{ say 1";
-    const diags = try collectStd(source, true, arena.allocator());
-    try testing.expectEqual(@as(usize, 1), diags.len);
-    try testing.expectEqualStrings("this block is never closed", diags[0].message);
-    try testing.expectEqualStrings("{", source[diags[0].start_byte..diags[0].end_byte]);
+    const diagnostics = try collectStd(source, true, arena.allocator());
+    try testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try testing.expectEqualStrings("this block is never closed", diagnostics[0].message);
+    try testing.expectEqualStrings("{", source[diagnostics[0].start_byte..diagnostics[0].end_byte]);
 }

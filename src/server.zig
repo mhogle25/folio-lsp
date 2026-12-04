@@ -46,8 +46,8 @@ pub const Server = struct {
     registry: ?*LishRegistry = null,
     /// Workspace roots from `initialize`. Owned by `allocator`.
     roots: std.ArrayListUnmanaged([]const u8) = .empty,
-    /// Host vocabulary file specs from `initializationOptions`. Owned by `allocator`.
-    vocabulary_specs: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// Host vocabulary file specifications from `initializationOptions`. Owned by `allocator`.
+    vocabulary_specifications: std.ArrayListUnmanaged([]const u8) = .empty,
     /// True once a game vocabulary merged ops; only then are unknown ops warned about.
     host_ops_loaded: bool = false,
 
@@ -68,8 +68,8 @@ pub const Server = struct {
         }
         for (server.roots.items) |root| server.allocator.free(root);
         server.roots.deinit(server.allocator);
-        for (server.vocabulary_specs.items) |spec| server.allocator.free(spec);
-        server.vocabulary_specs.deinit(server.allocator);
+        for (server.vocabulary_specifications.items) |specification| server.allocator.free(specification);
+        server.vocabulary_specifications.deinit(server.allocator);
     }
 
     pub fn handle(server: *Server, body: []const u8, arena: std.mem.Allocator) !void {
@@ -105,7 +105,7 @@ pub const Server = struct {
 
     fn handleInitialize(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
         try core.collectRoots(server.allocator, &server.roots, params);
-        try core.collectVocabularySpecs(server.allocator, &server.vocabulary_specs, params);
+        try core.collectVocabularySpecifications(server.allocator, &server.vocabulary_specifications, params);
         server.state = .initialized;
 
         try server.sendResult(id, lsp.InitializeResult{
@@ -144,7 +144,7 @@ pub const Server = struct {
         _ = try registry.loadVocabulary(dump.written(), null);
 
         // Layer game-specific host ops from configured / auto-discovered files.
-        const merged = try core.loadVocabularies(NAME, PROJECT_VOCABULARY_FILE, server.io, server.log, server.allocator, registry, server.vocabulary_specs.items, server.roots.items);
+        const merged = try core.loadVocabularies(NAME, PROJECT_VOCABULARY_FILE, server.io, server.log, server.allocator, registry, server.vocabulary_specifications.items, server.roots.items);
         server.host_ops_loaded = merged > 0;
         server.registry = registry;
         return registry;
@@ -201,9 +201,9 @@ pub const Server = struct {
     }
 
     fn completeScenes(server: *Server, id: std.json.Value, located: Located, content_start: u32, memory: std.mem.Allocator) !void {
-        const decls = try scenes.declarationsAt(located.source, memory);
+        const declarations = try scenes.declarationsAt(located.source, memory);
         var items: std.ArrayListUnmanaged(lish_lsp.completion.Item) = .empty;
-        for (decls) |declaration| try items.append(memory, .{ .label = declaration.name, .kind = .variable, .detail = "scene", .documentation = "", .snippet = declaration.name });
+        for (declarations) |declaration| try items.append(memory, .{ .label = declaration.name, .kind = .variable, .detail = "scene", .documentation = "", .snippet = declaration.name });
 
         const range_start = located.table.position(content_start);
         const range_end = located.table.position(located.cursor);
@@ -217,12 +217,12 @@ pub const Server = struct {
         const memory = arena.allocator();
 
         const located = (try core.documentCursor(&server.documents, params, memory)) orelse return server.sendNull(id);
-        const refs = try scenes.referencesAt(located.source, memory);
-        const ref = refContaining(refs, located.cursor) orelse return server.sendNull(id);
-        const decls = try scenes.declarationsAt(located.source, memory);
-        const decl = declNamed(decls, ref.name) orelse return server.sendNull(id);
+        const references = try scenes.referencesAt(located.source, memory);
+        const reference = referenceContaining(references, located.cursor) orelse return server.sendNull(id);
+        const declarations = try scenes.declarationsAt(located.source, memory);
+        const declaration = declarationNamed(declarations, reference.name) orelse return server.sendNull(id);
 
-        try server.sendResult(id, locationOf(located.uri, located.table, decl.name_start, decl.name_end));
+        try server.sendResult(id, locationOf(located.uri, located.table, declaration.name_start, declaration.name_end));
     }
 
     fn handleReferences(server: *Server, id: std.json.Value, params: ?std.json.Value) !void {
@@ -231,16 +231,16 @@ pub const Server = struct {
         const memory = arena.allocator();
 
         const located = (try core.documentCursor(&server.documents, params, memory)) orelse return server.sendResult(id, &[_]lsp.Location{});
-        const decls = try scenes.declarationsAt(located.source, memory);
-        const refs = try scenes.referencesAt(located.source, memory);
-        const name = sceneNameAt(decls, refs, located.cursor) orelse return server.sendResult(id, &[_]lsp.Location{});
+        const declarations = try scenes.declarationsAt(located.source, memory);
+        const references = try scenes.referencesAt(located.source, memory);
+        const name = sceneNameAt(declarations, references, located.cursor) orelse return server.sendResult(id, &[_]lsp.Location{});
 
         var locations: std.ArrayList(lsp.Location) = .empty;
-        for (refs) |ref| {
-            if (!std.mem.eql(u8, ref.name, name)) continue;
-            try locations.append(memory, locationOf(located.uri, located.table, ref.start, ref.end));
+        for (references) |reference| {
+            if (!std.mem.eql(u8, reference.name, name)) continue;
+            try locations.append(memory, locationOf(located.uri, located.table, reference.start, reference.end));
         }
-        if (includeDeclaration(params)) for (decls) |declaration| {
+        if (includeDeclaration(params)) for (declarations) |declaration| {
             if (!std.mem.eql(u8, declaration.name, name)) continue;
             try locations.append(memory, locationOf(located.uri, located.table, declaration.name_start, declaration.name_end));
         };
@@ -255,14 +255,14 @@ pub const Server = struct {
         const located = (try core.documentCursor(&server.documents, params, memory)) orelse return server.sendNull(id);
         const new_name = newNameOf(params) orelse return server.sendNull(id);
         if (try sceneNameProblem(memory, new_name)) |problem| return server.sendError(id, .invalid_params, problem);
-        const decls = try scenes.declarationsAt(located.source, memory);
-        const refs = try scenes.referencesAt(located.source, memory);
-        const name = sceneNameAt(decls, refs, located.cursor) orelse return server.sendNull(id);
+        const declarations = try scenes.declarationsAt(located.source, memory);
+        const references = try scenes.referencesAt(located.source, memory);
+        const name = sceneNameAt(declarations, references, located.cursor) orelse return server.sendNull(id);
 
         const Span = struct { start: u32, end: u32 };
         var spans: std.ArrayListUnmanaged(Span) = .empty;
-        for (decls) |declaration| if (std.mem.eql(u8, declaration.name, name)) try spans.append(memory, .{ .start = declaration.name_start, .end = declaration.name_end });
-        for (refs) |reference| if (std.mem.eql(u8, reference.name, name)) try spans.append(memory, .{ .start = reference.start, .end = reference.end });
+        for (declarations) |declaration| if (std.mem.eql(u8, declaration.name, name)) try spans.append(memory, .{ .start = declaration.name_start, .end = declaration.name_end });
+        for (references) |reference| if (std.mem.eql(u8, reference.name, name)) try spans.append(memory, .{ .start = reference.start, .end = reference.end });
         lish_lsp.sorting.sortByStart(Span, spans.items);
 
         const edits = try memory.alloc(lsp.TextEdit, spans.items.len);
@@ -284,23 +284,23 @@ pub const Server = struct {
         const uri = core.stringField(text_document, "uri") orelse return server.sendResult(id, &[_]lsp.DocumentSymbol{});
         const document = server.documents.get(uri) orelse return server.sendResult(id, &[_]lsp.DocumentSymbol{});
         const table = try LineTable.build(document.text, memory);
-        const decls = try scenes.declarationsAt(document.text, memory);
+        const declarations = try scenes.declarationsAt(document.text, memory);
 
-        const symbols = try memory.alloc(lsp.DocumentSymbol, decls.len);
-        for (decls, symbols, 0..) |declaration, *symbol, i| {
-            const name_pos = table.position(declaration.name_start);
+        const symbols = try memory.alloc(lsp.DocumentSymbol, declarations.len);
+        for (declarations, symbols, 0..) |declaration, *symbol, i| {
+            const name_position = table.position(declaration.name_start);
             const name_end = table.position(declaration.name_end);
             // A scene runs to the start of the next scene's line, or to the end of the document.
-            const body_end: lsp.Position = if (i + 1 < decls.len)
-                .{ .line = table.position(decls[i + 1].name_start).line, .character = 0 }
+            const body_end: lsp.Position = if (i + 1 < declarations.len)
+                .{ .line = table.position(declarations[i + 1].name_start).line, .character = 0 }
             else
                 table.position(@intCast(document.text.len));
 
             symbol.* = .{
                 .name = declaration.name,
                 .kind = lsp.SYMBOL_KIND_FUNCTION,
-                .range = .{ .start = .{ .line = name_pos.line, .character = 0 }, .end = body_end },
-                .selectionRange = .{ .start = name_pos, .end = name_end },
+                .range = .{ .start = .{ .line = name_position.line, .character = 0 }, .end = body_end },
+                .selectionRange = .{ .start = name_position, .end = name_end },
             };
         }
         try server.sendResult(id, symbols);
@@ -365,12 +365,12 @@ pub const Server = struct {
 
         const registry = try server.ensureRegistry();
         const table = try LineTable.build(document.text, memory);
-        const diags = try diagnostics_mod.collect(document.text, registry, server.host_ops_loaded, memory);
+        const diagnostics = try diagnostics_mod.collect(document.text, registry, server.host_ops_loaded, memory);
 
         try server.sendNotification("textDocument/publishDiagnostics", lsp.PublishDiagnosticsParams{
             .uri = uri,
             .version = document.version,
-            .diagnostics = try feature_encode.diagnostics(memory, diags, table, "folio"),
+            .diagnostics = try feature_encode.diagnostics(memory, diagnostics, table, "folio"),
         });
     }
 
@@ -391,19 +391,19 @@ pub const Server = struct {
     }
 };
 
-fn refContaining(refs: []const scenes.Reference, cursor: u32) ?scenes.Reference {
-    for (refs) |ref| if (cursor >= ref.start and cursor <= ref.end) return ref;
+fn referenceContaining(references: []const scenes.Reference, cursor: u32) ?scenes.Reference {
+    for (references) |reference| if (cursor >= reference.start and cursor <= reference.end) return reference;
     return null;
 }
 
-fn declNamed(decls: []const scenes.Declaration, name: []const u8) ?scenes.Declaration {
-    for (decls) |declaration| if (std.mem.eql(u8, declaration.name, name)) return declaration;
+fn declarationNamed(declarations: []const scenes.Declaration, name: []const u8) ?scenes.Declaration {
+    for (declarations) |declaration| if (std.mem.eql(u8, declaration.name, name)) return declaration;
     return null;
 }
 
-fn sceneNameAt(decls: []const scenes.Declaration, refs: []const scenes.Reference, cursor: u32) ?[]const u8 {
-    for (decls) |declaration| if (cursor >= declaration.name_start and cursor <= declaration.name_end) return declaration.name;
-    for (refs) |reference| if (cursor >= reference.start and cursor <= reference.end) return reference.name;
+fn sceneNameAt(declarations: []const scenes.Declaration, references: []const scenes.Reference, cursor: u32) ?[]const u8 {
+    for (declarations) |declaration| if (cursor >= declaration.name_start and cursor <= declaration.name_end) return declaration.name;
+    for (references) |reference| if (cursor >= reference.start and cursor <= reference.end) return reference.name;
     return null;
 }
 

@@ -23,14 +23,14 @@ pub const Block = struct {
 
 fn isBlock(token: TokenType) bool {
     return switch (token) {
-        .lish_inline, .lish_defer, .instant_lish, .char_lish => true,
+        .inline_lish, .deferred_lish, .instant_lish, .typewriter_lish => true,
         else => false,
     };
 }
 
 fn braceOffset(token: TokenType) u32 {
     return switch (token) {
-        .lish_inline => 0,
+        .inline_lish => 0,
         else => 1,
     };
 }

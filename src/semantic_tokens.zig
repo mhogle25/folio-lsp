@@ -46,7 +46,7 @@ fn structureTokens(source: []const u8, tokens: []const folio.token.Token, alloca
             .beat_break => {
                 try out.append(allocator, .{ .start = start, .end = start + 2, .token_type = .keyword });
             },
-            .instant_string, .char_string => {
+            .instant_string, .typewriter_string => {
                 // Whole literal: sigil + open quote + body + close quote.
                 const body_start: u32 = @intCast(folio.lexer.offsetOf(source, token.value));
                 const literal_end = body_start + @as(u32, @intCast(token.value.len)) + 1;

@@ -56,14 +56,14 @@ pub fn referencesAt(source: []const u8, allocator: Allocator) Allocator.Error![]
 
 fn walk(node: *const AstNode, block_start: u32, out: *std.ArrayListUnmanaged(Reference), allocator: Allocator) Allocator.Error!void {
     switch (node.body) {
-        .expression => |expr| {
-            if (sceneArg(expr)) |arg| try out.append(allocator, .{
+        .expression => |expression| {
+            if (sceneArg(expression)) |arg| try out.append(allocator, .{
                 .name = arg.name,
                 .start = arg.node.position.start + 1 + block_start,
                 .end = arg.node.position.end - 1 + block_start,
             });
-            try walk(expr.id, block_start, out, allocator);
-            for (expr.args) |memory| try walk(memory, block_start, out, allocator);
+            try walk(expression.id, block_start, out, allocator);
+            for (expression.args) |memory| try walk(memory, block_start, out, allocator);
         },
         .scope_thunk => |inner| try walk(inner, block_start, out, allocator),
         else => {},
@@ -77,11 +77,11 @@ const SceneArgument = struct {
     name: []const u8,
 };
 
-fn sceneArg(expr: lish.ast.AstExpression) ?SceneArgument {
-    const op = lish_lsp.ast_walk.bareIdentifierName(expr.id) orelse return null;
+fn sceneArg(expression: lish.ast.AstExpression) ?SceneArgument {
+    const op = lish_lsp.ast_walk.bareIdentifierName(expression.id) orelse return null;
     if (!std.mem.eql(u8, op, folio.ops.SCENE_ID)) return null;
-    if (expr.args.len == 0) return null;
-    const arg = expr.args[0];
+    if (expression.args.len == 0) return null;
+    const arg = expression.args[0];
     return .{ .node = arg, .name = quotedString(arg) orelse return null };
 }
 
@@ -103,7 +103,7 @@ pub fn sceneCompletionStart(block_text: []const u8, cursor: u32) ?u32 {
     var i = open; // index of the opening quote
     while (i > 0 and std.ascii.isWhitespace(block_text[i - 1])) i -= 1;
     const word_end = i;
-    while (i > 0 and isWordChar(block_text[i - 1])) i -= 1;
+    while (i > 0 and isWordCharacter(block_text[i - 1])) i -= 1;
     if (!std.mem.eql(u8, block_text[i..word_end], folio.ops.SCENE_ID)) return null;
     return open + 1;
 }
@@ -112,7 +112,7 @@ fn openQuoteBefore(text: []const u8, cursor: u32) ?u32 {
     var i: u32 = 0;
     var in_string = false;
     var quote: u8 = 0;
-    var open_idx: u32 = 0;
+    var open_index: u32 = 0;
     const limit = @min(cursor, @as(u32, @intCast(text.len)));
     while (i < limit) : (i += 1) {
         const character = text[i];
@@ -125,10 +125,10 @@ fn openQuoteBefore(text: []const u8, cursor: u32) ?u32 {
         } else if (character == tok.QUOTE_DOUBLE or character == tok.QUOTE_SINGLE) {
             in_string = true;
             quote = character;
-            open_idx = i;
+            open_index = i;
         }
     }
-    return if (in_string) open_idx else null;
+    return if (in_string) open_index else null;
 }
 
 fn isWordBoundary(character: u8) bool {
@@ -146,7 +146,7 @@ fn isWordBoundary(character: u8) bool {
     };
 }
 
-fn isWordChar(character: u8) bool {
+fn isWordCharacter(character: u8) bool {
     return !std.ascii.isWhitespace(character) and !isWordBoundary(character);
 }
 
@@ -156,11 +156,11 @@ test "declarations enumerates scene names with spans" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source = "::intro\nHi.\n::shop\nWelcome.\n";
-    const decls = try declarationsAt(source, arena.allocator());
-    try testing.expectEqual(@as(usize, 2), decls.len);
-    try testing.expectEqualStrings("intro", decls[0].name);
-    try testing.expectEqualStrings("shop", decls[1].name);
-    try testing.expectEqualStrings("shop", source[decls[1].name_start..decls[1].name_end]);
+    const declared = try declarationsAt(source, arena.allocator());
+    try testing.expectEqual(@as(usize, 2), declared.len);
+    try testing.expectEqualStrings("intro", declared[0].name);
+    try testing.expectEqualStrings("shop", declared[1].name);
+    try testing.expectEqualStrings("shop", source[declared[1].name_start..declared[1].name_end]);
 }
 
 test "references finds scene jumps with folio-absolute spans" {
@@ -169,12 +169,12 @@ test "references finds scene jumps with folio-absolute spans" {
     const memory = arena.allocator();
     const source = "::main\nGo %{ scene \"shop\" } now.\n";
     const table = try LineTable.build(source, memory);
-    const refs = try referencesAt(source, memory);
-    try testing.expectEqual(@as(usize, 1), refs.len);
-    try testing.expectEqualStrings("shop", refs[0].name);
+    const jumps = try referencesAt(source, memory);
+    try testing.expectEqual(@as(usize, 1), jumps.len);
+    try testing.expectEqualStrings("shop", jumps[0].name);
     // The span is the string content, offset to line 1 (inside the block).
-    try testing.expectEqualStrings("shop", source[refs[0].start..refs[0].end]);
-    try testing.expectEqual(@as(u32, 1), table.position(refs[0].start).line);
+    try testing.expectEqualStrings("shop", source[jumps[0].start..jumps[0].end]);
+    try testing.expectEqual(@as(u32, 1), table.position(jumps[0].start).line);
 }
 
 test "references span the text between the quotes, even with an escaped quote inside" {
@@ -182,17 +182,17 @@ test "references span the text between the quotes, even with an escaped quote in
     defer arena.deinit();
     const memory = arena.allocator();
     const source = "::main\nGo %{ scene \"say \\\"hi\\\"\" } now.\n";
-    const refs = try referencesAt(source, memory);
-    try testing.expectEqual(@as(usize, 1), refs.len);
-    try testing.expectEqualStrings("say \"hi\"", refs[0].name);
-    try testing.expectEqualStrings("say \\\"hi\\\"", source[refs[0].start..refs[0].end]);
+    const jumps = try referencesAt(source, memory);
+    try testing.expectEqual(@as(usize, 1), jumps.len);
+    try testing.expectEqualStrings("say \"hi\"", jumps[0].name);
+    try testing.expectEqualStrings("say \\\"hi\\\"", source[jumps[0].start..jumps[0].end]);
 }
 
 test "an unquoted scene argument is not a jump" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const refs = try referencesAt("::main\n{ scene shop }\n::shop\n", arena.allocator());
-    try testing.expectEqual(@as(usize, 0), refs.len);
+    const jumps = try referencesAt("::main\n{ scene shop }\n::shop\n", arena.allocator());
+    try testing.expectEqual(@as(usize, 0), jumps.len);
 }
 
 test "sceneCompletionStart detects a scene name being typed" {
